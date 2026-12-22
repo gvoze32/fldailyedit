@@ -25,7 +25,8 @@ serde.workspace = true
 serde_json.workspace = true
 chrono.workspace = true
 clap = { version = "4", features = ["derive", "wrap_help"] }
-eframe = { version = "0.37", default-features = false, features = ["wgpu", "default_fonts"] }
+# glow: OpenGL, for when DirectX 12 can't start.
+eframe = { version = "0.37", default-features = false, features = ["wgpu", "glow", "default_fonts"] }
 rfd = "0.17"
 opener = { version = "0.9", features = ["reveal"] }
 

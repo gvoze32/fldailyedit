@@ -8,7 +8,11 @@ pub mod platform;
 pub mod progress;
 pub mod result;
 pub mod setup;
+pub mod start;
 pub mod theme;
+mod window;
+
+pub use self::window::run;
 
 use std::path::PathBuf;
 use std::sync::mpsc::{Receiver, Sender, channel};
@@ -641,27 +645,4 @@ impl eframe::App for App {
     fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
         self.show(ui);
     }
-}
-
-/// Open the window and run until it closes.
-pub fn run(services: Services) -> eframe::Result {
-    let mut viewport = egui::ViewportBuilder::default()
-        .with_title("FL Daily Edit")
-        .with_inner_size([780.0, 780.0])
-        .with_min_inner_size([640.0, 540.0]);
-    if let Ok(icon) = eframe::icon_data::from_png_bytes(include_bytes!("../../assets/icon.png")) {
-        viewport = viewport.with_icon(icon);
-    }
-    let options = eframe::NativeOptions {
-        viewport,
-        ..Default::default()
-    };
-    eframe::run_native(
-        "FL Daily Edit",
-        options,
-        Box::new(move |cc| {
-            theme::apply(&cc.egui_ctx);
-            Ok(Box::new(App::new(services)))
-        }),
-    )
 }

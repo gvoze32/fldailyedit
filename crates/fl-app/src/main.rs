@@ -57,7 +57,7 @@ fn main() -> ExitCode {
         Err(error) => {
             rfd::MessageDialog::new()
                 .set_title("FL Daily Edit")
-                .set_description(format!("The app could not start: {error}"))
+                .set_description(error)
                 .set_level(rfd::MessageLevel::Error)
                 .show();
             ExitCode::FAILURE

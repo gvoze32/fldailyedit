@@ -17,7 +17,7 @@ use fl_engine::api::{
     ChangeCounts, Environment, ErrorCode, Outcome, Stage, UpdateError, UpdateResult,
 };
 
-fn main() -> eframe::Result {
+fn main() -> Result<(), String> {
     let mode = std::env::args().nth(1).unwrap_or_default();
     let step = |stage, message: &str, current, total| {
         [
