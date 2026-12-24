@@ -438,6 +438,39 @@ fn snapshot_short_name_prefers_local_long_identity_over_catalog_name() {
     assert_eq!(found.confidence, 100.0);
 }
 
+#[test]
+fn snapshot_nickname_matches_by_shirt_age_and_position_before_release() {
+    let player_id = 3017;
+    let matcher = matcher_with_attrs(
+        &[("Pedro Gonçalves", player_id)],
+        HashMap::from([(player_id, attrs("LWF", 28))]),
+        &[],
+    );
+    let team_player_map: RosterMap = HashMap::from([(10, vec![player_id])]);
+    let shirt_numbers: ShirtNumbers = HashMap::from([(10, HashMap::from([(player_id, 28)]))]);
+    let candidate = SquadMember {
+        position: "LW".to_owned(),
+        age: 28,
+        shirt_number: Some(28),
+        ..member("Pote", Some(875133))
+    };
+
+    let found = match_snapshot_member(
+        &matcher,
+        &candidate,
+        10,
+        &team_player_map,
+        80.0,
+        Some(&shirt_numbers),
+        &all_roster_ids(&team_player_map),
+    );
+
+    assert_eq!(
+        (found.id, found.name.as_str(), found.confidence),
+        (Some(player_id), "Pedro Gonçalves", 95.0)
+    );
+}
+
 // py: test_snapshot_global_fuzzy_rejects_unsafe_near_name
 #[test]
 fn snapshot_global_fuzzy_rejects_unsafe_near_name() {

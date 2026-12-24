@@ -131,6 +131,9 @@ fn match_short_name_by_current_shirt(
         let adjacent_attacking = ATTACKING_SHORT_ALIAS_POSITIONS
             .contains(&provider_position.as_str())
             && ATTACKING_SHORT_ALIAS_POSITIONS.contains(&candidate_position.as_str());
+        let plausible_alias = !provider_position.is_empty()
+            && !candidate_position.is_empty()
+            && (position_compatible || adjacent_attacking);
         for (candidate_norm, candidate_name) in matcher.player_names(player_id) {
             let Some(first_token) = candidate_norm.split_whitespace().next() else {
                 continue;
@@ -140,7 +143,7 @@ fn match_short_name_by_current_shirt(
                 continue;
             }
             let score = matcher.score_player(query_token, candidate_norm, &ScoreContext::default());
-            if score < MIN_SHORT_ALIAS_SCORE {
+            if score < MIN_SHORT_ALIAS_SCORE && !plausible_alias {
                 continue;
             }
             match candidates.iter_mut().find(|(id, _, _)| *id == player_id) {
