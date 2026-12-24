@@ -13,7 +13,7 @@ use crate::api::{CancelToken, ErrorCode, Stage, UpdateError, UpdateParts};
 use crate::backup;
 use crate::log::{LogRecord, TransferLog, isoformat_utc};
 use crate::paths::StatePaths;
-use crate::report::{self, LeagueMove, SkippedRow};
+use crate::report::{self, FormationChange, LeagueMove, SkippedRow};
 
 /// What the commit stage produced.
 #[derive(Debug, Default)]
@@ -106,6 +106,7 @@ pub(crate) fn log_records(
 /// Append the audit log and write the reports. Failures are returned as
 /// warnings: the save itself is already safely written. Returns the report
 /// files written (empty when writing them failed).
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn publish_records(
     paths: &StatePaths,
     scope: &str,
@@ -114,6 +115,7 @@ pub(crate) fn publish_records(
     now: DateTime<Utc>,
     parts: &UpdateParts,
     league_moves: &[LeagueMove],
+    formation_changes: &[FormationChange],
 ) -> (Vec<PathBuf>, Vec<String>) {
     let mut warnings = Vec::new();
     let log = TransferLog::new(paths.transfer_log());
@@ -122,13 +124,22 @@ pub(crate) fn publish_records(
             "Save published, but the transfer log could not be updated: {error}"
         ));
     }
-    let reports = write_reports(paths, scope, entries, skipped, now, parts, league_moves)
-        .unwrap_or_else(|error| {
-            warnings.push(format!(
-                "Save published, but report generation failed: {error}"
-            ));
-            Vec::new()
-        });
+    let reports = write_reports(
+        paths,
+        scope,
+        entries,
+        skipped,
+        now,
+        parts,
+        league_moves,
+        formation_changes,
+    )
+    .unwrap_or_else(|error| {
+        warnings.push(format!(
+            "Save published, but report generation failed: {error}"
+        ));
+        Vec::new()
+    });
     (reports, warnings)
 }
 
@@ -136,6 +147,7 @@ pub(crate) fn publish_records(
 /// nothing, so the not-applied report and the next run's window stay current).
 /// A run without transfers leaves the skipped-transfer file alone: it has
 /// checked no transfer, and that file seeds the next run's window.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn write_reports(
     paths: &StatePaths,
     scope: &str,
@@ -144,6 +156,7 @@ pub(crate) fn write_reports(
     now: DateTime<Utc>,
     parts: &UpdateParts,
     league_moves: &[LeagueMove],
+    formation_changes: &[FormationChange],
 ) -> Result<Vec<PathBuf>, report::ReportError> {
     let rows = parts.transfers.then_some(skipped);
     let note = parts_note(parts);
@@ -152,6 +165,7 @@ pub(crate) fn write_reports(
         entries,
         rows,
         league_moves,
+        formation_changes,
         note.as_deref(),
         now,
     )?;
@@ -194,7 +208,7 @@ fn parts_note(parts: &UpdateParts) -> Option<String> {
         " Transfers were not checked."
     };
     Some(format!(
-        "Partial update: only {list} were updated.{unchecked} Formation, tactics and lineup changes are not itemised in this report."
+        "Partial update: only {list} were updated.{unchecked} Tactics and lineup changes are not itemised in this report."
     ))
 }
 
@@ -240,7 +254,7 @@ mod tests {
         assert_eq!(parts_note(&without_leagues), None);
         let note = parts_note(&lineups_only()).unwrap();
         assert!(
-            note.starts_with("Partial update: only formations, tactics and lineups were updated. Transfers were not checked."),
+            note.starts_with("Partial update: only formations, tactics and lineups were updated. Transfers were not checked. Tactics and lineup changes are not itemised in this report."),
             "{note}"
         );
     }
@@ -256,7 +270,7 @@ mod tests {
         let now = Utc.with_ymd_and_hms(2026, 10, 24, 22, 25, 55).unwrap();
 
         let written =
-            write_reports(&paths, "/s/EDIT", &[], &[], now, &lineups_only(), &[]).unwrap();
+            write_reports(&paths, "/s/EDIT", &[], &[], now, &lineups_only(), &[], &[]).unwrap();
         assert_eq!(written.len(), 2, "no skipped-transfer file reported");
         assert_eq!(std::fs::read_to_string(&skipped_file).unwrap(), "kept\n");
         let markdown = std::fs::read_to_string(&written[0]).unwrap();
@@ -266,8 +280,17 @@ mod tests {
             "{markdown}"
         );
 
-        let written =
-            write_reports(&paths, "/s/EDIT", &[], &[], now, &UpdateParts::FULL, &[]).unwrap();
+        let written = write_reports(
+            &paths,
+            "/s/EDIT",
+            &[],
+            &[],
+            now,
+            &UpdateParts::FULL,
+            &[],
+            &[],
+        )
+        .unwrap();
         assert_eq!(written.len(), 3);
         assert_eq!(std::fs::read_to_string(&skipped_file).unwrap(), "");
     }

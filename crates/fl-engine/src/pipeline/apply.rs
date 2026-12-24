@@ -21,6 +21,7 @@ use crate::planning::{
     Plan, PlayerMatcher, RosterAction, ShirtStatus, SkippedTransfer, plan_captain_updates,
     plan_lineup_clubs, plan_shirt_batch,
 };
+use crate::report::FormationChange;
 
 /// Refusals that skip one event instead of failing the run: the save state
 /// simply no longer matches the plan.
@@ -61,6 +62,8 @@ pub(crate) struct Applied {
     pub(crate) counts: ChangeCounts,
     /// Applied-change records, transfers first, then captains.
     pub(crate) entries: Vec<LogRecord>,
+    /// Clubs whose game-plan formation changed, for the report.
+    pub(crate) formation_changes: Vec<FormationChange>,
     /// Events the save refused at apply time.
     pub(crate) refused: Vec<SkippedTransfer>,
     pub(crate) gameplan_changed: bool,
@@ -81,6 +84,7 @@ impl Applied {
         total.unchanged = latest.unchanged;
         total.safety_skipped = latest.safety_skipped;
         self.entries.extend(round.entries);
+        self.formation_changes.extend(round.formation_changes);
         self.refused = round.refused;
         self.gameplan_changed |= round.gameplan_changed;
     }
@@ -134,6 +138,7 @@ pub(crate) fn apply(
     let counts = &mut applied.counts;
 
     let mut changed_teams: HashSet<u32> = HashSet::new();
+    let mut formation_changes: Vec<FormationChange> = Vec::new();
     let formations: &[(u32, String)] = if input.parts.formations {
         &plan.formations
     } else {
@@ -145,6 +150,16 @@ pub(crate) fn apply(
             Ok(changed) if changed > 0 => {
                 counts.formations += 1;
                 changed_teams.insert(*team_id);
+                let club = input.matcher.team_name(*team_id);
+                formation_changes.push(FormationChange {
+                    club: if club.is_empty() {
+                        format!("Team {team_id}")
+                    } else {
+                        club.to_owned()
+                    },
+                    formation: formation.clone(),
+                    dry_run: input.dry_run,
+                });
             }
             Ok(_) => {}
             Err(error) => applied.warnings.push(format!(
@@ -152,6 +167,7 @@ pub(crate) fn apply(
             )),
         }
     }
+    applied.formation_changes = formation_changes;
     if counts.formations > 0 {
         reporter.say(
             stage,
@@ -632,11 +648,18 @@ mod tests {
             counts: counts(transfers, unchanged, safety_skipped),
             ..Applied::default()
         };
+        let mut with_formation = round(5, 100, 7);
+        with_formation.formation_changes.push(FormationChange {
+            club: "Example FC".into(),
+            formation: "4-3-3".into(),
+            dry_run: false,
+        });
         let mut total = Applied::default();
-        total.absorb(round(5, 100, 7));
+        total.absorb(with_formation);
         total.absorb(round(3, 108, 4));
         total.absorb(round(0, 111, 4));
         assert_eq!(total.counts, counts(8, 111, 4));
+        assert_eq!(total.formation_changes.len(), 1);
         assert!(total.is_effective());
         assert!(!round(0, 1, 0).is_effective());
     }
