@@ -30,10 +30,11 @@ pub use self::parse::window_disposition;
 use self::parse::{
     Disposition, extract_captain, extract_shirt_number_updates, extract_squad_snapshot,
     extract_transfers_from_team_data, formation_from_match_page, latest_team_match_page,
-    parse_fotmob_item, payload_team_name, team_api_url,
+    league_page_payload, league_page_url, parse_fotmob_item, payload_team_name, team_page_payload,
+    team_page_url,
 };
 use crate::dates::{DateError, DateRange, SinceDate, Window, resolve_date_range};
-use crate::http::{HttpClient, HttpError, Request, Response, RetryPolicy};
+use crate::http::{HttpClient, HttpError, Request, RetryPolicy};
 use crate::model::{CaptainUpdate, ScrapeResult, SquadSnapshot, Transfer, merge_transfers};
 
 pub const TRANSFERS_URL: &str = "https://www.fotmob.com/transfers";
@@ -51,8 +52,8 @@ pub const DEFAULT_HEADERS: [(&str, &str); 3] = [
     ("Referer", TRANSFERS_URL),
 ];
 
-/// Headers for rendered match pages (override Accept/Referer of the defaults).
-const PAGE_HEADERS: [(&str, &str); 2] = [
+/// Headers for rendered pages (override Accept/Referer of the defaults).
+pub(crate) const PAGE_HEADERS: [(&str, &str); 2] = [
     ("Accept", "text/html,application/xhtml+xml"),
     ("Referer", "https://www.fotmob.com/"),
 ];
@@ -92,6 +93,55 @@ fn map_http(error: HttpError, label: &str) -> FotmobError {
             FotmobError::Incomplete(format!("Error fetching {label}: {message}"))
         }
     }
+}
+
+/// Fetch a rendered HTML page with the shared browser headers.
+pub(crate) async fn fetch_page_html(
+    client: &HttpClient,
+    url: &str,
+    label: &str,
+    timeout: Option<StdDuration>,
+) -> Result<String, FotmobError> {
+    let mut request = Request::get(url)
+        .headers(DEFAULT_HEADERS)
+        .headers(PAGE_HEADERS);
+    if let Some(timeout) = timeout {
+        request = request.timeout(timeout);
+    }
+    let response = client
+        .execute(&request, &RetryPolicy::FOTMOB)
+        .await
+        .map_err(|error| map_http(error, label))?;
+    match response.status {
+        200 => Ok(response.text()),
+        status => Err(FotmobError::Incomplete(format!(
+            "{label} returned HTTP {status}"
+        ))),
+    }
+}
+
+pub(crate) async fn fetch_team_page(
+    client: &HttpClient,
+    team_id: i64,
+) -> Result<Value, FotmobError> {
+    let url = team_page_url(team_id);
+    let label = format!("FotMob team page {team_id}");
+    let html = fetch_page_html(client, &url, &label, None).await?;
+    team_page_payload(&html, team_id)
+        .ok_or_else(|| FotmobError::Incomplete(format!("{label} did not contain the team payload")))
+}
+
+pub(crate) async fn fetch_league_page(
+    client: &HttpClient,
+    league_id: i64,
+    timeout: Option<StdDuration>,
+) -> Result<Value, FotmobError> {
+    let url = league_page_url(league_id);
+    let label = format!("FotMob league page {league_id}");
+    let html = fetch_page_html(client, &url, &label, timeout).await?;
+    league_page_payload(&html, league_id).ok_or_else(|| {
+        FotmobError::Incomplete(format!("{label} did not contain the league payload"))
+    })
 }
 
 /// Tunables of a [`FotmobScraper`].
@@ -151,7 +201,7 @@ pub struct FotmobScraper {
 
 enum ObjectFetch {
     NotModified,
-    Object(Value, Response),
+    Object(Value),
 }
 
 /// Outcome of fetching the requested clubs, including warnings for clubs that
@@ -208,7 +258,7 @@ impl FotmobScraper {
                     .json()
                     .map_err(|e| FotmobError::Incomplete(format!("Error fetching {label}: {e}")))?;
                 if value.is_object() {
-                    Ok(ObjectFetch::Object(value, response))
+                    Ok(ObjectFetch::Object(value))
                 } else {
                     Err(FotmobError::Incomplete(format!(
                         "{label} returned a non-object JSON payload"
@@ -245,7 +295,7 @@ impl FotmobScraper {
             let label = format!("FotMob page {page}");
             let url = feed_url(page, request.popular_only);
             tracing::debug!("Fetching FotMob API page {page}: {url}");
-            let ObjectFetch::Object(data, _) = self.fetch_object(&url, &label, &[]).await? else {
+            let ObjectFetch::Object(data) = self.fetch_object(&url, &label, &[]).await? else {
                 return Err(FotmobError::Incomplete(format!(
                     "{label} returned HTTP 304"
                 )));
@@ -326,21 +376,34 @@ impl FotmobScraper {
         cache: &TeamPayloadCache,
         now: DateTime<Utc>,
     ) -> Result<Arc<Value>, FotmobError> {
-        let url = team_api_url(team_id);
-        let label = format!("FotMob team API {team_id}");
+        let url = team_page_url(team_id);
+        let label = format!("FotMob team page {team_id}");
         let conditional = cache.conditional_headers(team_id);
-        let fetched = self.fetch_object(&url, &label, &conditional).await?;
-        match fetched {
-            ObjectFetch::Object(data, response) => Ok(cache.update(team_id, data, &response, now)),
-            ObjectFetch::NotModified if !conditional.is_empty() => {
-                cache.touch(team_id, now).ok_or_else(|| {
-                    FotmobError::Incomplete(format!(
-                        "FotMob team cache {team_id} is not a JSON object"
-                    ))
-                })
+        let request = Request::get(&url)
+            .headers(DEFAULT_HEADERS)
+            .headers(PAGE_HEADERS)
+            .headers(conditional.iter().cloned())
+            .timeout(StdDuration::from_secs(30));
+        let response = self
+            .http
+            .execute(&request, &self.options.retry)
+            .await
+            .map_err(|error| map_http(error, &label))?;
+        match response.status {
+            304 if !conditional.is_empty() => cache.touch(team_id, now).ok_or_else(|| {
+                FotmobError::Incomplete(format!("FotMob team cache {team_id} is not a JSON object"))
+            }),
+            304 => Err(FotmobError::Incomplete(format!(
+                "{label} returned HTTP 304"
+            ))),
+            200 => {
+                let payload = team_page_payload(&response.text(), team_id).ok_or_else(|| {
+                    FotmobError::Incomplete(format!("{label} did not contain the team payload"))
+                })?;
+                Ok(cache.update(team_id, payload, &response, now))
             }
-            ObjectFetch::NotModified => Err(FotmobError::Incomplete(format!(
-                "FotMob team API {team_id} returned HTTP 304"
+            status => Err(FotmobError::Incomplete(format!(
+                "{label} returned HTTP {status}"
             ))),
         }
     }

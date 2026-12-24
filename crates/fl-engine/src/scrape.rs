@@ -240,7 +240,10 @@ pub async fn scrape(
         .fetch_clubs(club_ids, &clubs_request, plan.now, Some(progress))
         .await
         .map_err(fotmob_failure)?;
-    warnings.extend(club_scrape.warnings);
+    for warning in club_scrape.warnings {
+        emit.say(format!("⚠ {warning}"));
+        warnings.push(warning);
+    }
     let club_batch = club_scrape.result;
     emit.say(format!(
         "FotMob squads: {} squads, {} captain markers",
@@ -264,7 +267,7 @@ pub async fn scrape(
     if plan.club_filter.is_none() && parts.transfers {
         check()?;
         emit.say(format!("Fetching the live FotMob transfer feed ({cutoff})"));
-        let feed = fotmob
+        let feed = match fotmob
             .fetch_transfers(
                 &FeedRequest {
                     max_pages: None,
@@ -275,7 +278,18 @@ pub async fn scrape(
                 plan.now,
             )
             .await
-            .map_err(fotmob_failure)?;
+        {
+            Ok(feed) => feed,
+            Err(FotmobError::Cancelled) => return Err(cancelled()),
+            Err(error) => {
+                let warning = format!(
+                    "FotMob transfer feed unavailable; continuing with club pages and other sources: {error}"
+                );
+                emit.say(format!("⚠ {warning}"));
+                warnings.push(warning);
+                ScrapeResult::default()
+            }
+        };
         pending.extend(feed.pending_transfers);
         batches.push(feed.transfers);
 
