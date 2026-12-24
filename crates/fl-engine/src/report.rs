@@ -86,6 +86,16 @@ pub struct FormationChange {
     pub dry_run: bool,
 }
 
+/// A club's starting XI changed. Shown in the reports only; lineups are not
+/// transfer-log records.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LineupChange {
+    pub club: String,
+    pub incoming: Vec<String>,
+    pub outgoing: Vec<String>,
+    pub dry_run: bool,
+}
+
 /// Paths written by [`write_reports`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReportPaths {
@@ -124,7 +134,7 @@ pub fn write_reports(
     skipped: &[SkippedRow],
     generated: DateTime<Utc>,
 ) -> Result<ReportPaths, ReportError> {
-    write_reports_noted(dir, entries, Some(skipped), &[], &[], None, generated)
+    write_reports_noted(dir, entries, Some(skipped), &[], &[], &[], None, generated)
 }
 
 /// [`write_reports`] for a run that updated only some parts of the save:
@@ -138,15 +148,28 @@ pub fn write_reports_noted(
     skipped: Option<&[SkippedRow]>,
     league_moves: &[LeagueMove],
     formation_changes: &[FormationChange],
+    lineup_changes: &[LineupChange],
     note: Option<&str>,
     generated: DateTime<Utc>,
 ) -> Result<ReportPaths, ReportError> {
     fs::create_dir_all(dir)?;
     let rows = skipped.unwrap_or_default();
-    let mut markdown =
-        render_markdown_with_changes(entries, rows, league_moves, formation_changes, generated);
-    let mut html =
-        render_html_with_changes(entries, rows, league_moves, formation_changes, generated);
+    let mut markdown = render_markdown_with_changes(
+        entries,
+        rows,
+        league_moves,
+        formation_changes,
+        lineup_changes,
+        generated,
+    );
+    let mut html = render_html_with_changes(
+        entries,
+        rows,
+        league_moves,
+        formation_changes,
+        lineup_changes,
+        generated,
+    );
     if let Some(note) = note {
         markdown = markdown_with_note(&markdown, note);
         html = html_with_note(&html, note);
@@ -171,8 +194,8 @@ pub fn write_reports_noted(
 
 /// The empty-state sentence of a report with nothing to list.
 const NO_CHANGES_TEXT: &str = "No save changes were needed in this run.";
-/// What a partial run says instead: tactics and lineups are never itemised,
-/// so "no save changes" would be wrong.
+/// What a partial run says instead: tactics are never itemised, so "no save
+/// changes" would be wrong.
 const NOTHING_LISTED_TEXT: &str = "Nothing to list for the parts that were updated.";
 
 /// The note goes right under the "Generated" line.
@@ -454,6 +477,29 @@ fn formation_markdown(changes: &[FormationChange]) -> Vec<String> {
     md
 }
 
+fn lineup_markdown(changes: &[LineupChange]) -> Vec<String> {
+    if changes.is_empty() {
+        return Vec::new();
+    }
+    let mut md = vec![
+        format!("### Lineup changes ({})", changes.len()),
+        String::new(),
+        "| Status | Club | In | Out |".to_owned(),
+        "|:---:|---|---|---|".to_owned(),
+    ];
+    for entry in changes {
+        let status = if entry.dry_run { "Dry-run" } else { "Updated" };
+        md.push(format!(
+            "| {status} | **{}** | {} | {} |",
+            cell(&entry.club),
+            cell(&entry.incoming.join(", ")),
+            cell(&entry.outgoing.join(", ")),
+        ));
+    }
+    md.push(String::new());
+    md
+}
+
 fn skipped_markdown(skipped: &[SkippedRow]) -> Vec<String> {
     if skipped.is_empty() {
         return Vec::new();
@@ -510,15 +556,16 @@ pub fn render_markdown_with_leagues(
     league_moves: &[LeagueMove],
     generated: DateTime<Utc>,
 ) -> String {
-    render_markdown_with_changes(entries, skipped, league_moves, &[], generated)
+    render_markdown_with_changes(entries, skipped, league_moves, &[], &[], generated)
 }
 
-/// [`render_markdown`] with the league and formation changes of the run.
+/// [`render_markdown`] with the league, formation and lineup changes of the run.
 pub fn render_markdown_with_changes(
     entries: &[LogRecord],
     skipped: &[SkippedRow],
     league_moves: &[LeagueMove],
     formation_changes: &[FormationChange],
+    lineup_changes: &[LineupChange],
     generated: DateTime<Utc>,
 ) -> String {
     let now = generated_label(generated);
@@ -531,9 +578,10 @@ pub fn render_markdown_with_changes(
             format!("**Generated:** `{now}`"),
             String::new(),
         ];
-        if league_moves.is_empty() && formation_changes.is_empty() {
+        if league_moves.is_empty() && formation_changes.is_empty() && lineup_changes.is_empty() {
             lines.push("> No save changes were needed in this run.".to_owned());
         } else {
+            lines.extend(lineup_markdown(lineup_changes));
             lines.extend(formation_markdown(formation_changes));
             lines.extend(league_markdown(league_moves));
         }
@@ -666,6 +714,7 @@ pub fn render_markdown_with_changes(
         md.push(String::new());
     }
 
+    md.extend(lineup_markdown(lineup_changes));
     md.extend(formation_markdown(formation_changes));
     md.extend(league_markdown(league_moves));
     md.extend(skipped_lines);
@@ -816,6 +865,37 @@ fn formation_html(changes: &[FormationChange]) -> String {
     )
 }
 
+fn lineup_html(changes: &[LineupChange]) -> String {
+    if changes.is_empty() {
+        return String::new();
+    }
+    let rows: String = changes
+        .iter()
+        .map(|entry| {
+            let badge = if entry.dry_run {
+                "<span class=\"badge badge-dry\">Dry-run</span>"
+            } else {
+                "<span class=\"badge badge-number\">Lineup changed</span>"
+            };
+            format!(
+                "<tr><td>{badge}</td><td><strong>{}</strong></td><td>{}</td><td>{}</td></tr>",
+                value(&entry.club, "Unknown"),
+                value(&entry.incoming.join(", "), "-"),
+                value(&entry.outgoing.join(", "), "-"),
+            )
+        })
+        .collect();
+    html_section(
+        "report-section lineup-section",
+        "Lineup changes",
+        "Clubs whose starting XI changed from their latest lineup.",
+        changes.len(),
+        "Lineup change details",
+        "<th>Status</th><th>Club</th><th>In</th><th>Out</th>",
+        &rows,
+    )
+}
+
 fn skipped_html(skipped: &[SkippedRow]) -> String {
     if skipped.is_empty() {
         return String::new();
@@ -873,15 +953,16 @@ pub fn render_html_with_leagues(
     league_moves: &[LeagueMove],
     generated: DateTime<Utc>,
 ) -> String {
-    render_html_with_changes(entries, skipped, league_moves, &[], generated)
+    render_html_with_changes(entries, skipped, league_moves, &[], &[], generated)
 }
 
-/// [`render_html`] with the league and formation changes of the run.
+/// [`render_html`] with the league, formation and lineup changes of the run.
 pub fn render_html_with_changes(
     entries: &[LogRecord],
     skipped: &[SkippedRow],
     league_moves: &[LeagueMove],
     formation_changes: &[FormationChange],
+    lineup_changes: &[LineupChange],
     generated: DateTime<Utc>,
 ) -> String {
     let now = generated_label(generated);
@@ -1002,14 +1083,16 @@ pub fn render_html_with_changes(
     let empty_state = if sections.all.is_empty()
         && league_moves.is_empty()
         && formation_changes.is_empty()
+        && lineup_changes.is_empty()
     {
         "<section class=\"empty\"><strong>Everything already current.</strong><p>No save changes were needed in this run.</p></section>"
     } else {
         ""
     };
-    // Formation and league changes follow the captain changes in the page.
+    // Lineup, formation and league changes follow the captain changes in the page.
     let captain_section = format!(
-        "{captain_section}{}{}",
+        "{captain_section}{}{}{}",
+        lineup_html(lineup_changes),
         formation_html(formation_changes),
         league_html(league_moves)
     );
@@ -1388,15 +1471,15 @@ mod tests {
             },
         ];
         assert_eq!(
-            render_markdown_with_changes(&[], &[], &[], &[], generated),
+            render_markdown_with_changes(&[], &[], &[], &[], &[], generated),
             render_markdown(&[], &[], generated)
         );
         assert_eq!(
-            render_html_with_changes(&[], &[], &[], &[], generated),
+            render_html_with_changes(&[], &[], &[], &[], &[], generated),
             render_html(&[], &[], generated)
         );
 
-        let markdown = render_markdown_with_changes(&[], &[], &[], &changes, generated);
+        let markdown = render_markdown_with_changes(&[], &[], &[], &changes, &[], generated);
         assert!(markdown.contains("### Formation changes (2)"), "{markdown}");
         assert!(
             markdown.contains("| Updated | **Fiorentina** | `4-3-3` |"),
@@ -1411,11 +1494,50 @@ mod tests {
             "a formation-only run did change the save"
         );
 
-        let html = render_html_with_changes(&[], &[], &[], &changes, generated);
+        let html = render_html_with_changes(&[], &[], &[], &changes, &[], generated);
         assert!(html.contains("Formation changes"), "{html}");
         assert!(html.contains("<strong>Fiorentina</strong>"), "{html}");
         assert!(html.contains("<code>4-3-3</code>"), "{html}");
         assert!(html.contains("Burnley &lt;FC&gt;"), "{html}");
+        assert!(!html.contains("Everything already current"), "{html}");
+    }
+
+    #[test]
+    fn lineup_changes_get_their_own_section_without_touching_the_rest() {
+        let generated = Utc.with_ymd_and_hms(2026, 10, 24, 22, 25, 55).unwrap();
+        let changes = vec![LineupChange {
+            club: "Como <1907>".into(),
+            incoming: vec!["Nico Paz".into(), "Maxence Caqueret".into()],
+            outgoing: vec!["Assane Diao".into()],
+            dry_run: false,
+        }];
+        assert_eq!(
+            render_markdown_with_changes(&[], &[], &[], &[], &[], generated),
+            render_markdown(&[], &[], generated)
+        );
+        assert_eq!(
+            render_html_with_changes(&[], &[], &[], &[], &[], generated),
+            render_html(&[], &[], generated)
+        );
+
+        let markdown = render_markdown_with_changes(&[], &[], &[], &[], &changes, generated);
+        assert!(markdown.contains("### Lineup changes (1)"), "{markdown}");
+        assert!(
+            markdown.contains(
+                "| Updated | **Como <1907>** | Nico Paz, Maxence Caqueret | Assane Diao |"
+            ),
+            "{markdown}"
+        );
+        assert!(
+            !markdown.contains("No save changes were needed"),
+            "a lineup-only run did change the save"
+        );
+
+        let html = render_html_with_changes(&[], &[], &[], &[], &changes, generated);
+        assert!(html.contains("Lineup changes"), "{html}");
+        assert!(html.contains("Como &lt;1907&gt;"), "{html}");
+        assert!(html.contains("Nico Paz"), "{html}");
+        assert!(html.contains("Assane Diao"), "{html}");
         assert!(!html.contains("Everything already current"), "{html}");
     }
 

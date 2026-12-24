@@ -340,6 +340,7 @@ impl Run {
             &request.parts,
             &league_moves,
             &applied.formation_changes,
+            &applied.lineup_changes,
         );
         warnings.extend(publish_warnings);
         Ok(UpdateResult {
@@ -404,6 +405,7 @@ impl Run {
                 &skipped,
                 now,
                 &request.parts,
+                &[],
                 &[],
                 &[],
             )

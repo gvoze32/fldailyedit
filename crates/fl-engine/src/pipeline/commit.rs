@@ -13,7 +13,7 @@ use crate::api::{CancelToken, ErrorCode, Stage, UpdateError, UpdateParts};
 use crate::backup;
 use crate::log::{LogRecord, TransferLog, isoformat_utc};
 use crate::paths::StatePaths;
-use crate::report::{self, FormationChange, LeagueMove, SkippedRow};
+use crate::report::{self, FormationChange, LeagueMove, LineupChange, SkippedRow};
 
 /// What the commit stage produced.
 #[derive(Debug, Default)]
@@ -116,6 +116,7 @@ pub(crate) fn publish_records(
     parts: &UpdateParts,
     league_moves: &[LeagueMove],
     formation_changes: &[FormationChange],
+    lineup_changes: &[LineupChange],
 ) -> (Vec<PathBuf>, Vec<String>) {
     let mut warnings = Vec::new();
     let log = TransferLog::new(paths.transfer_log());
@@ -133,6 +134,7 @@ pub(crate) fn publish_records(
         parts,
         league_moves,
         formation_changes,
+        lineup_changes,
     )
     .unwrap_or_else(|error| {
         warnings.push(format!(
@@ -157,6 +159,7 @@ pub(crate) fn write_reports(
     parts: &UpdateParts,
     league_moves: &[LeagueMove],
     formation_changes: &[FormationChange],
+    lineup_changes: &[LineupChange],
 ) -> Result<Vec<PathBuf>, report::ReportError> {
     let rows = parts.transfers.then_some(skipped);
     let note = parts_note(parts);
@@ -166,6 +169,7 @@ pub(crate) fn write_reports(
         rows,
         league_moves,
         formation_changes,
+        lineup_changes,
         note.as_deref(),
         now,
     )?;
@@ -208,7 +212,7 @@ fn parts_note(parts: &UpdateParts) -> Option<String> {
         " Transfers were not checked."
     };
     Some(format!(
-        "Partial update: only {list} were updated.{unchecked} Tactics and lineup changes are not itemised in this report."
+        "Partial update: only {list} were updated.{unchecked} Tactics changes are not itemised in this report."
     ))
 }
 
@@ -254,7 +258,7 @@ mod tests {
         assert_eq!(parts_note(&without_leagues), None);
         let note = parts_note(&lineups_only()).unwrap();
         assert!(
-            note.starts_with("Partial update: only formations, tactics and lineups were updated. Transfers were not checked. Tactics and lineup changes are not itemised in this report."),
+            note.starts_with("Partial update: only formations, tactics and lineups were updated. Transfers were not checked. Tactics changes are not itemised in this report."),
             "{note}"
         );
     }
@@ -269,8 +273,18 @@ mod tests {
         std::fs::write(&skipped_file, "kept\n").unwrap();
         let now = Utc.with_ymd_and_hms(2026, 10, 24, 22, 25, 55).unwrap();
 
-        let written =
-            write_reports(&paths, "/s/EDIT", &[], &[], now, &lineups_only(), &[], &[]).unwrap();
+        let written = write_reports(
+            &paths,
+            "/s/EDIT",
+            &[],
+            &[],
+            now,
+            &lineups_only(),
+            &[],
+            &[],
+            &[],
+        )
+        .unwrap();
         assert_eq!(written.len(), 2, "no skipped-transfer file reported");
         assert_eq!(std::fs::read_to_string(&skipped_file).unwrap(), "kept\n");
         let markdown = std::fs::read_to_string(&written[0]).unwrap();
@@ -287,6 +301,7 @@ mod tests {
             &[],
             now,
             &UpdateParts::FULL,
+            &[],
             &[],
             &[],
         )
