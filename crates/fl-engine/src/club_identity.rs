@@ -668,7 +668,29 @@ fn name_bindings(pes_clubs: &BTreeMap<u32, String>, catalog: &[TeamEntry]) -> Ve
             continue;
         }
         let same_tier_runner = scored[1..].iter().find(|c| c.tier == best.tier);
-        if same_tier_runner.is_some_and(|runner| best.score - runner.score < FUZZY_MARGIN) {
+        if catalog[best.index].fotmob_id >= LEGACY_FOTMOB_ID_LIMIT {
+            let legacy: Vec<Proposal> = scored
+                .iter()
+                .copied()
+                .filter(|c| {
+                    c.score >= MATCH_THRESHOLD
+                        && best.score - c.score < FUZZY_MARGIN
+                        && catalog[c.index].fotmob_id < LEGACY_FOTMOB_ID_LIMIT
+                        && (c.tier != 1
+                            || has_meaningful_fuzzy_overlap(pes_name, &catalog[c.index].name))
+                })
+                .collect();
+            match legacy[..] {
+                [only] => best = only,
+                [] if same_tier_runner
+                    .is_some_and(|runner| best.score - runner.score < FUZZY_MARGIN) =>
+                {
+                    continue;
+                }
+                [] => {}
+                _ => continue,
+            }
+        } else if same_tier_runner.is_some_and(|runner| best.score - runner.score < FUZZY_MARGIN) {
             let legacy: Vec<Proposal> = scored
                 .iter()
                 .copied()
@@ -956,26 +978,48 @@ mod tests {
     }
 
     #[test]
+    fn name_pass_prefers_legacy_club_over_duplicate_sitemap_entries() {
+        let dir = tempfile::tempdir().unwrap();
+        let index = build(
+            dir.path(),
+            &[(4219, "Como 1907"), (120, "Juventus FC")],
+            &[
+                team(10171, "Como"),
+                team(1_802_179, "Calcio Como 1907"),
+                team(9885, "Juventus"),
+                team(277_828, "Juventus FC"),
+            ],
+            "s",
+        );
+        assert_eq!(index.pes_for_fotmob(10171), Some(4219));
+        assert_eq!(index.pes_for_fotmob(1_802_179), None);
+        assert_eq!(index.fotmob_for_pes(4219), Some(10171));
+        assert_eq!(index.pes_for_fotmob(9885), Some(120));
+        assert_eq!(index.pes_for_fotmob(277_828), None);
+        assert_eq!(index.fotmob_for_pes(120), Some(9885));
+    }
+
+    #[test]
     fn overlap_evidence_overrides_name_binding() {
         let dir = tempfile::tempdir().unwrap();
         let squad = players(0, 20);
         let (rosters, names) = rosters_of(&[(4219, &squad)]);
         let mut index = build(
             dir.path(),
-            &[(4219, "Como 1907")],
-            &[team(10171, "Como"), team(1_802_179, "Calcio Como 1907")],
+            &[(4219, "Alpha Club")],
+            &[team(20, "Alpha Club"), team(30, "Beta Club")],
             "s",
         );
-        assert_eq!(index.pes_for_fotmob(1_802_179), Some(4219));
+        assert_eq!(index.pes_for_fotmob(20), Some(4219));
         let evidence = index.prepare_rosters(&rosters, &names);
 
         let learned =
-            index.learn_from_snapshot(&snapshot(10171, "Como", &only_names(&squad)), &evidence);
+            index.learn_from_snapshot(&snapshot(30, "Beta Club", &only_names(&squad)), &evidence);
 
         assert_eq!(learned, Some(4219));
-        assert_eq!(index.pes_for_fotmob(10171), Some(4219));
-        assert_eq!(index.pes_for_fotmob(1_802_179), None);
-        assert_eq!(index.fotmob_for_pes(4219), Some(10171));
+        assert_eq!(index.pes_for_fotmob(30), Some(4219));
+        assert_eq!(index.pes_for_fotmob(20), None);
+        assert_eq!(index.fotmob_for_pes(4219), Some(30));
     }
 
     #[test]
