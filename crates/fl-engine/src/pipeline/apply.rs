@@ -7,7 +7,7 @@
 use std::collections::{HashMap, HashSet};
 
 use fl_save::edit_file::EditFile;
-use fl_save::layout::TacticalField;
+use fl_save::layout::{FIRST_TEAM_SLOT_COUNT, GP_LINEUP, TacticalField};
 use fl_save::roster::{AddRequest, MoveRequest, RepairOptions, RosterErrorKind};
 use fl_sources::model::ScrapeResult;
 
@@ -21,6 +21,7 @@ use crate::planning::{
     Plan, PlayerMatcher, RosterAction, ShirtStatus, SkippedTransfer, plan_captain_updates,
     plan_lineup_clubs, plan_shirt_batch,
 };
+use crate::report::{FormationChange, LineupChange};
 
 /// Refusals that skip one event instead of failing the run: the save state
 /// simply no longer matches the plan.
@@ -61,6 +62,10 @@ pub(crate) struct Applied {
     pub(crate) counts: ChangeCounts,
     /// Applied-change records, transfers first, then captains.
     pub(crate) entries: Vec<LogRecord>,
+    /// Clubs whose game-plan formation changed, for the report.
+    pub(crate) formation_changes: Vec<FormationChange>,
+    /// Clubs whose starting XI changed, for the report.
+    pub(crate) lineup_changes: Vec<LineupChange>,
     /// Events the save refused at apply time.
     pub(crate) refused: Vec<SkippedTransfer>,
     pub(crate) gameplan_changed: bool,
@@ -81,6 +86,8 @@ impl Applied {
         total.unchanged = latest.unchanged;
         total.safety_skipped = latest.safety_skipped;
         self.entries.extend(round.entries);
+        self.formation_changes.extend(round.formation_changes);
+        self.lineup_changes.extend(round.lineup_changes);
         self.refused = round.refused;
         self.gameplan_changed |= round.gameplan_changed;
     }
@@ -134,6 +141,7 @@ pub(crate) fn apply(
     let counts = &mut applied.counts;
 
     let mut changed_teams: HashSet<u32> = HashSet::new();
+    let mut formation_changes: Vec<FormationChange> = Vec::new();
     let formations: &[(u32, String)] = if input.parts.formations {
         &plan.formations
     } else {
@@ -145,6 +153,16 @@ pub(crate) fn apply(
             Ok(changed) if changed > 0 => {
                 counts.formations += 1;
                 changed_teams.insert(*team_id);
+                let club = input.matcher.team_name(*team_id);
+                formation_changes.push(FormationChange {
+                    club: if club.is_empty() {
+                        format!("Team {team_id}")
+                    } else {
+                        club.to_owned()
+                    },
+                    formation: formation.clone(),
+                    dry_run: input.dry_run,
+                });
             }
             Ok(_) => {}
             Err(error) => applied.warnings.push(format!(
@@ -152,6 +170,7 @@ pub(crate) fn apply(
             )),
         }
     }
+    applied.formation_changes = formation_changes;
     if counts.formations > 0 {
         reporter.say(
             stage,
@@ -396,7 +415,16 @@ pub(crate) fn apply(
         ));
     }
 
-    applied.gameplan_changed = align_game_plans(edit, input, &touched, &changed_teams, reporter);
+    let mut lineup_changes = Vec::new();
+    applied.gameplan_changed = align_game_plans(
+        edit,
+        input,
+        &touched,
+        &changed_teams,
+        reporter,
+        &mut lineup_changes,
+    );
+    applied.lineup_changes = lineup_changes;
     let counts = &mut applied.counts;
 
     let current_rosters = roster_map(&edit.rosters());
@@ -496,6 +524,13 @@ fn sorted_batch_update(
     edit.update_player_shirt_numbers(team, &updates)
 }
 
+fn player_name(edit: &EditFile, player_id: u32) -> String {
+    edit.player_metadata(player_id)
+        .map(|info| info.name)
+        .filter(|name| !name.is_empty())
+        .unwrap_or_else(|| format!("Player {player_id}"))
+}
+
 /// Re-pick the XI and bench of every club with a live squad snapshot or a
 /// roster change by native rating, and repair every game plan. Returns
 /// whether any game plan's bytes changed.
@@ -505,6 +540,7 @@ fn align_game_plans(
     touched: &HashSet<u32>,
     changed_teams: &HashSet<u32>,
     reporter: &mut Reporter<'_>,
+    lineup_changes: &mut Vec<LineupChange>,
 ) -> bool {
     // Lineups on: every game plan is repaired, the aligned clubs re-picked.
     // Lineups off: only the clubs this run changed (roster moves, a new
@@ -532,7 +568,72 @@ fn align_game_plans(
             only_teams: Some(changed_teams.clone()),
         }
     };
+    let tracked: Vec<(u32, Vec<u32>)> = edit
+        .rosters()
+        .into_iter()
+        .filter_map(|team| {
+            let plan = edit.game_plan(team.team_id)?;
+            let slots = plan.get(GP_LINEUP..GP_LINEUP + FIRST_TEAM_SLOT_COUNT)?;
+            let starters = slots
+                .iter()
+                .filter_map(|&slot| {
+                    let player_id = team.player_ids.get(usize::from(slot)).copied().unwrap_or(0);
+                    (player_id != 0).then_some(player_id)
+                })
+                .collect();
+            Some((team.team_id, starters))
+        })
+        .collect();
     let metrics = edit.repair_game_plans(&options);
+    for (team_id, before) in tracked {
+        let Some(slots) = edit
+            .game_plan(team_id)
+            .and_then(|plan| plan.get(GP_LINEUP..GP_LINEUP + FIRST_TEAM_SLOT_COUNT))
+        else {
+            continue;
+        };
+        let Some(roster) = edit.roster(team_id) else {
+            continue;
+        };
+        let after: Vec<u32> = slots
+            .iter()
+            .filter_map(|&slot| {
+                let player_id = roster
+                    .player_ids
+                    .get(usize::from(slot))
+                    .copied()
+                    .unwrap_or(0);
+                (player_id != 0).then_some(player_id)
+            })
+            .collect();
+        if before == after {
+            continue;
+        }
+        let incoming: Vec<String> = after
+            .iter()
+            .filter(|player_id| !before.contains(player_id))
+            .map(|&player_id| player_name(edit, player_id))
+            .collect();
+        let outgoing: Vec<String> = before
+            .iter()
+            .filter(|player_id| !after.contains(player_id))
+            .map(|&player_id| player_name(edit, player_id))
+            .collect();
+        if incoming.is_empty() && outgoing.is_empty() {
+            continue;
+        }
+        let club = input.matcher.team_name(team_id);
+        lineup_changes.push(LineupChange {
+            club: if club.is_empty() {
+                format!("Team {team_id}")
+            } else {
+                club.to_owned()
+            },
+            incoming,
+            outgoing,
+            dry_run: input.dry_run,
+        });
+    }
     if metrics.changed_game_plans == 0 {
         return false;
     }
@@ -632,11 +733,25 @@ mod tests {
             counts: counts(transfers, unchanged, safety_skipped),
             ..Applied::default()
         };
+        let mut with_formation = round(5, 100, 7);
+        with_formation.formation_changes.push(FormationChange {
+            club: "Example FC".into(),
+            formation: "4-3-3".into(),
+            dry_run: false,
+        });
+        with_formation.lineup_changes.push(LineupChange {
+            club: "Example FC".into(),
+            incoming: vec!["New Striker".into()],
+            outgoing: vec!["Old Striker".into()],
+            dry_run: false,
+        });
         let mut total = Applied::default();
-        total.absorb(round(5, 100, 7));
+        total.absorb(with_formation);
         total.absorb(round(3, 108, 4));
         total.absorb(round(0, 111, 4));
         assert_eq!(total.counts, counts(8, 111, 4));
+        assert_eq!(total.formation_changes.len(), 1);
+        assert_eq!(total.lineup_changes.len(), 1);
         assert!(total.is_effective());
         assert!(!round(0, 1, 0).is_effective());
     }
