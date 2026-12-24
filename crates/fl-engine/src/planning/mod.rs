@@ -216,7 +216,20 @@ pub fn plan_transfers(input: &PlanInput<'_>) -> Plan {
         duplicate_shirt_dropped: deduped.discarded,
     };
 
-    let fotmob_team_map = input.club_identity.map(fotmob_team_map).unwrap_or_default();
+    let mut fotmob_team_map = input.club_identity.map(fotmob_team_map).unwrap_or_default();
+    for snapshot in &scrape.squad_snapshots {
+        if snapshot.complete
+            && !fotmob_team_map.contains_key(&snapshot.team_id_fotmob)
+            && let Some(team_id) = resolve_snapshot_club(
+                input.matcher,
+                input.club_identity,
+                snapshot.team_id_fotmob,
+                &snapshot.club_name,
+            )
+        {
+            fotmob_team_map.insert(snapshot.team_id_fotmob, team_id);
+        }
+    }
     let formations =
         plan_gameplan_formations(&scrape.squad_snapshots, input.club_ids, &fotmob_team_map);
     let tactics = if scrape.tactical_updates.is_empty() {

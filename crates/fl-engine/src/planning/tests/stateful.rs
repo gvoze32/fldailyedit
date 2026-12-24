@@ -275,3 +275,34 @@ fn history_entries_without_dates_replay_before_dated_ones() {
     assert_eq!(replayed.permanent_routes[&(1, 20)].len(), 1);
     assert_eq!(replayed.permanent_routes.len(), 1);
 }
+
+#[test]
+fn formation_uses_snapshot_club_resolved_by_name_when_unbound() {
+    let matcher = matcher(&[], &[("Example FC", 10)]);
+    let mut shape = snapshot("Example FC", 42, Vec::new());
+    shape.formation = Some("4-3-3".to_owned());
+    let scrape = ScrapeResult {
+        squad_snapshots: vec![shape],
+        ..ScrapeResult::default()
+    };
+    let rosters = [team(10, &ids(1001..1012))];
+    let clubs = club_set(&[10]);
+    let identity = identity(&[], Some(&matcher));
+    let names = HashMap::new();
+    let plan = plan_transfers(&PlanInput {
+        scrape: &scrape,
+        matcher: &matcher,
+        club_identity: Some(&identity),
+        threshold: 80.0,
+        rosters: &rosters,
+        club_ids: &clubs,
+        history: &[],
+        player_names: &names,
+        overflow: &NoOverflow,
+        allow_overflow_release: true,
+        today: chrono::NaiveDate::from_ymd_opt(2026, 10, 24).unwrap(),
+        squad_moves: true,
+    });
+    assert_eq!(plan.formations, [(10, "4-3-3".to_owned())]);
+    assert_eq!(plan.fotmob_team_map.get(&42), Some(&10));
+}
