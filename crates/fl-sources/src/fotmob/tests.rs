@@ -1,7 +1,7 @@
 //! Behavioral tests of the FotMob scraper on synthetic payloads; real-data
 //! parity lives in `parity_fotmob.rs`.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -12,7 +12,7 @@ use serde_json::{Value, json};
 use super::parse::{
     extract_captain, extract_shirt_number_updates, extract_squad_members, extract_squad_snapshot,
     extract_transfers_from_team_data, formation_from_match_page, latest_team_match_page,
-    parse_fotmob_item,
+    league_page_payload, league_page_url, parse_fotmob_item, team_page_payload, team_page_url,
 };
 use super::{ClubsRequest, FeedRequest, FotmobError, FotmobOptions, FotmobScraper, feed_url};
 use crate::dates::{SinceDate, Window};
@@ -474,7 +474,7 @@ fn complete_snapshot_for_full_payload_and_incomplete_for_short() {
     assert_eq!(snapshot.formation.as_deref(), Some("4-2-3-1"));
     assert_eq!(
         snapshot.formation_source_url,
-        "https://www.fotmob.com/api/data/teams?id=42"
+        "https://www.fotmob.com/teams/42/overview"
     );
     assert!(!extract_squad_snapshot(&squad_payload(10), 42, "Example FC").complete);
     assert!(
@@ -589,6 +589,11 @@ fn match_page_formation_requires_a_named_team_summary() {
         formation_from_match_page(html, &["Missing FC".to_owned()]),
         None
     );
+    let shortened = r"<html><main><p>Hove Albion (4-2-3-1): starting players</p></main></html>";
+    assert_eq!(
+        formation_from_match_page(shortened, &["Brighton & Hove Albion".to_owned()]).as_deref(),
+        Some("4-2-3-1")
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -596,7 +601,33 @@ fn match_page_formation_requires_a_named_team_summary() {
 // ---------------------------------------------------------------------------
 
 fn team_url(id: i64) -> String {
-    format!("https://www.fotmob.com/api/data/teams?id={id}")
+    team_page_url(id)
+}
+
+fn team_page_html(id: i64, body: &Value) -> String {
+    let next = json!({
+        "props": {"pageProps": {"fallback": {format!("team-{id}"): body}}},
+    });
+    format!(
+        "<!DOCTYPE html><html><body><script id=\"__NEXT_DATA__\" type=\"application/json\">{next}</script></body></html>"
+    )
+}
+
+fn team_page_response(id: i64, body: &Value, etag: Option<&str>) -> Outcome {
+    let html = team_page_html(id, body);
+    let mut headers = BTreeMap::new();
+    if let Some(etag) = etag {
+        headers.insert("etag".to_owned(), etag.to_owned());
+    }
+    Ok(Response {
+        status: 200,
+        headers,
+        body: html.into_bytes(),
+    })
+}
+
+fn ok_page(id: i64, body: &Value) -> Outcome {
+    team_page_response(id, body, None)
 }
 
 fn club_payload(id: i64) -> Value {
@@ -608,18 +639,14 @@ fn club_payload(id: i64) -> Value {
     payload
 }
 
-fn etag_response(body: &Value, etag: &str) -> Outcome {
-    Ok(Response {
-        status: 200,
-        headers: [("etag".to_owned(), etag.to_owned())].into_iter().collect(),
-        body: body.to_string().into_bytes(),
-    })
+fn etag_response(id: i64, body: &Value, etag: &str) -> Outcome {
+    team_page_response(id, body, Some(etag))
 }
 
 fn club_scraper(ids: &[i64], cache_dir: Option<&std::path::Path>) -> (FotmobScraper, Arc<Script>) {
     let script = Script::new(
         ids.iter()
-            .map(|id| (team_url(*id), vec![ok(&club_payload(*id))]))
+            .map(|id| (team_url(*id), vec![ok_page(*id, &club_payload(*id))]))
             .collect(),
     );
     let options = FotmobOptions {
@@ -629,13 +656,87 @@ fn club_scraper(ids: &[i64], cache_dir: Option<&std::path::Path>) -> (FotmobScra
     (scraper_over(script.clone(), options), script)
 }
 
+#[test]
+fn rendered_team_page_payload_is_extracted_and_trimmed() {
+    let mut body = club_payload(42);
+    body["table"] = json!([{"teamForm": {"42": [{"resultString": "W"}]}}]);
+    let html = team_page_html(42, &body);
+    let page = team_page_payload(&html, 42).unwrap();
+    assert_eq!(
+        super::parse::payload_team_name(&page, "fallback"),
+        "Club 42"
+    );
+    assert!(page.get("table").is_none());
+    assert!(
+        page.get("overview")
+            .unwrap()
+            .get("lastLineupStats")
+            .is_some()
+    );
+    assert_eq!(
+        page.pointer("/overview/teamForm/42"),
+        Some(&json!([{"resultString": "W"}]))
+    );
+    assert!(team_page_payload(&html, 99).is_none());
+    assert!(team_page_payload("<html></html>", 42).is_none());
+}
+
+#[test]
+fn rendered_team_page_keeps_the_team_form_list_for_match_pages() {
+    let mut body = club_payload(42);
+    body["overview"]["teamForm"] = json!([
+        {"resultString": "W", "linkToMatch": "/matches/example/abc#123",
+         "tooltipText": {"utcTime": "2026-09-20T12:00:00Z", "homeTeamId": 42,
+                         "awayTeamId": 7, "homeTeam": "Example FC", "awayTeam": "Other FC"}},
+    ]);
+    let html = team_page_html(42, &body);
+    let page = team_page_payload(&html, 42).unwrap();
+    assert_eq!(
+        page.pointer("/overview/teamForm/42/0/resultString"),
+        Some(&json!("W"))
+    );
+    assert_eq!(
+        latest_team_match_page(&page, 42),
+        Some((
+            "https://www.fotmob.com/matches/example/abc".to_owned(),
+            Some("Example FC".to_owned())
+        ))
+    );
+}
+
+#[test]
+fn rendered_league_page_payload_keeps_only_details_table_and_stats() {
+    let next = json!({
+        "props": {"pageProps": {
+            "details": {"id": 47, "selectedSeason": "2026/2027"},
+            "table": [{"data": {"table": {"all": []}}}],
+            "stats": {"teams": []},
+            "overview": {"huge": true},
+        }},
+    });
+    let html = format!(
+        "<html><script id=\"__NEXT_DATA__\" type=\"application/json\">{next}</script></html>"
+    );
+    let page = league_page_payload(&html, 47).unwrap();
+    assert_eq!(page["details"]["id"], 47);
+    assert!(page.get("table").is_some());
+    assert!(page.get("stats").is_some());
+    assert!(page.get("overview").is_none());
+    assert!(league_page_payload(&html, 48).is_none());
+    assert_eq!(
+        league_page_url(47),
+        "https://www.fotmob.com/leagues/47/overview"
+    );
+}
+
 #[tokio::test]
 async fn clubs_collect_transfers_squads_and_captains_in_request_order() {
     let (scraper, _) = club_scraper(&[3, 1, 2], None);
     let result = scraper
         .fetch_clubs(&[3, 1, 3, 2, 0, -5], &ClubsRequest::default(), now(), None)
         .await
-        .unwrap();
+        .unwrap()
+        .result;
     assert_eq!(
         names(&result.transfers),
         ["Signing 3", "Signing 1", "Signing 2"]
@@ -665,21 +766,32 @@ async fn clubs_require_valid_ids() {
 }
 
 #[tokio::test]
-async fn one_failed_club_aborts_the_scrape() {
+async fn one_failed_club_is_skipped_with_a_warning() {
     let script = Script::new(vec![
-        (team_url(1), vec![ok(&club_payload(1))]),
+        (team_url(1), vec![ok_page(1, &club_payload(1))]),
         (team_url(2), vec![status(404)]),
     ]);
     let scraper = scraper_over(script, FotmobOptions::default());
-    let error = scraper
+    let outcome = scraper
         .fetch_clubs(&[1, 2], &ClubsRequest::default(), now(), None)
         .await
-        .unwrap_err();
+        .unwrap();
+    assert_eq!(names(&outcome.result.transfers), ["Signing 1"]);
+    assert_eq!(
+        outcome
+            .result
+            .squad_snapshots
+            .iter()
+            .map(|s| s.team_id_fotmob)
+            .collect::<Vec<_>>(),
+        [1]
+    );
+    assert_eq!(outcome.warnings.len(), 1);
     assert!(
-        error
-            .to_string()
-            .contains("Club scrape incomplete at FotMob team 2"),
-        "{error}"
+        outcome.warnings[0].contains("Skipping FotMob club 2")
+            && outcome.warnings[0].contains("HTTP 404"),
+        "{}",
+        outcome.warnings[0]
     );
 }
 
@@ -691,14 +803,15 @@ async fn malformed_club_payload_does_not_abort_other_clubs() {
         "transfers": {"data": {"Players in": [1, "x", null, {"name": "Ok", "fromClub": "A", "toClub": "B", "transferDate": "2026-08-01"}]}},
     });
     let script = Script::new(vec![
-        (team_url(1), vec![ok(&club_payload(1))]),
-        (team_url(2), vec![ok(&weird)]),
+        (team_url(1), vec![ok_page(1, &club_payload(1))]),
+        (team_url(2), vec![ok_page(2, &weird)]),
     ]);
     let scraper = scraper_over(script, FotmobOptions::default());
     let result = scraper
         .fetch_clubs(&[1, 2], &ClubsRequest::default(), now(), None)
         .await
-        .unwrap();
+        .unwrap()
+        .result;
     assert_eq!(names(&result.transfers), ["Signing 1", "Ok"]);
     assert_eq!(
         result.squad_snapshots.len(),
@@ -713,7 +826,7 @@ async fn fresh_cache_needs_no_network_and_stale_cache_revalidates() {
     let payload = club_payload(7);
     let script = Script::new(vec![(
         team_url(7),
-        vec![etag_response(&payload, "\"v1\""), status(304)],
+        vec![etag_response(7, &payload, "\"v1\""), status(304)],
     )]);
     let scraper = scraper_over(
         script.clone(),
@@ -726,14 +839,16 @@ async fn fresh_cache_needs_no_network_and_stale_cache_revalidates() {
     let first = scraper
         .fetch_clubs(&[7], &ClubsRequest::default(), now(), None)
         .await
-        .unwrap();
+        .unwrap()
+        .result;
     assert_eq!(script.total(), 1);
 
     let soon = now() + chrono::Duration::hours(5);
     let cached = scraper
         .fetch_clubs(&[7], &ClubsRequest::default(), soon, None)
         .await
-        .unwrap();
+        .unwrap()
+        .result;
     assert_eq!(script.total(), 1, "served from the fresh cache");
     assert_eq!(cached, first);
 
@@ -741,7 +856,8 @@ async fn fresh_cache_needs_no_network_and_stale_cache_revalidates() {
     let revalidated = scraper
         .fetch_clubs(&[7], &ClubsRequest::default(), later, None)
         .await
-        .unwrap();
+        .unwrap()
+        .result;
     assert_eq!(script.total(), 2);
     assert_eq!(revalidated, first, "304 reuses the cached payload");
     let conditional = script.requests.lock().unwrap()[1].clone();
@@ -772,7 +888,7 @@ async fn stale_cache_is_never_used_after_retry_exhaustion() {
     let dir = tempfile::tempdir().unwrap();
     let script = Script::new(vec![(
         team_url(7),
-        vec![etag_response(&club_payload(7), "\"v1\""), status(503)],
+        vec![etag_response(7, &club_payload(7), "\"v1\""), status(503)],
     )]);
     let scraper = scraper_over(
         script,
@@ -786,11 +902,18 @@ async fn stale_cache_is_never_used_after_retry_exhaustion() {
         .await
         .unwrap();
     let later = now() + chrono::Duration::hours(7);
-    let error = scraper
+    let outcome = scraper
         .fetch_clubs(&[7], &ClubsRequest::default(), later, None)
         .await
-        .unwrap_err();
-    assert!(error.to_string().contains("HTTP 503"), "{error}");
+        .unwrap();
+    assert!(outcome.result.is_empty(), "stale payload must not be used");
+    assert_eq!(outcome.warnings.len(), 1);
+    assert!(
+        outcome.warnings[0].contains("Skipping FotMob club 7")
+            && outcome.warnings[0].contains("HTTP 503"),
+        "{}",
+        outcome.warnings[0]
+    );
 }
 
 #[tokio::test]
@@ -845,8 +968,8 @@ async fn club_fetching_bounds_concurrency() {
                 self.peak.fetch_max(now, Ordering::SeqCst);
                 tokio::time::sleep(Duration::from_millis(15)).await;
                 self.current.fetch_sub(1, Ordering::SeqCst);
-                let id: i64 = request.url.rsplit('=').next().unwrap().parse().unwrap();
-                ok(&club_payload(id))
+                let id: i64 = request.url.split('/').nth(4).unwrap().parse().unwrap();
+                ok_page(id, &club_payload(id))
             })
         }
     }
@@ -872,7 +995,8 @@ async fn club_fetching_bounds_concurrency() {
     let result = scraper
         .fetch_clubs(&ids, &ClubsRequest::default(), now(), None)
         .await
-        .unwrap();
+        .unwrap()
+        .result;
     assert_eq!(gauge.peak.load(Ordering::SeqCst), 2);
     let order: Vec<i64> = result
         .squad_snapshots

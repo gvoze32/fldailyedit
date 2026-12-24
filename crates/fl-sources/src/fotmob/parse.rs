@@ -10,8 +10,8 @@ use std::sync::LazyLock;
 
 use chrono::{DateTime, NaiveDate, Utc};
 use regex::Regex;
-use scraper::{Html, Node};
-use serde_json::Value;
+use scraper::{Html, Node, Selector};
+use serde_json::{Map, Value, json};
 
 use crate::dates::{parse_iso_date, parse_iso_datetime};
 use crate::lenient::{
@@ -22,8 +22,94 @@ use crate::model::{CaptainUpdate, SquadMember, SquadSnapshot, Transfer, Transfer
 
 pub(crate) const MIN_COMPLETE_SQUAD_MEMBERS: usize = 11;
 
-pub(crate) fn team_api_url(team_id: i64) -> String {
-    format!("https://www.fotmob.com/api/data/teams?id={team_id}")
+pub(crate) fn team_page_url(team_id: i64) -> String {
+    format!("https://www.fotmob.com/teams/{team_id}/overview")
+}
+
+pub(crate) fn league_page_url(league_id: i64) -> String {
+    format!("https://www.fotmob.com/leagues/{league_id}/overview")
+}
+
+fn embedded_next_data(html: &str) -> Option<Value> {
+    let document = Html::parse_document(html);
+    let selector = Selector::parse(r#"script#__NEXT_DATA__"#).ok()?;
+    let text: String = document.select(&selector).next()?.text().collect();
+    serde_json::from_str(&text).ok()
+}
+
+fn find_team_form(value: &Value, team_id: i64) -> Option<Value> {
+    match value {
+        Value::Object(map) => {
+            if let Some(forms) = map.get("teamForm") {
+                if let Some(rows) = forms
+                    .get(team_id.to_string())
+                    .filter(|rows| rows.is_array())
+                {
+                    return Some(rows.clone());
+                }
+                if forms.is_array() {
+                    return Some(forms.clone());
+                }
+            }
+            map.values()
+                .find_map(|nested| find_team_form(nested, team_id))
+        }
+        Value::Array(items) => items
+            .iter()
+            .find_map(|nested| find_team_form(nested, team_id)),
+        _ => None,
+    }
+}
+
+/// Team payload from the `__NEXT_DATA__` blob of a rendered team page, trimmed
+/// to the fields the scraper reads (keeping the same shape as the old API).
+pub(crate) fn team_page_payload(html: &str, team_id: i64) -> Option<Value> {
+    let next = embedded_next_data(html)?;
+    let team = next
+        .get("props")?
+        .get("pageProps")?
+        .get("fallback")?
+        .get(format!("team-{team_id}"))?;
+    let mut out = Map::new();
+    out.insert("details".to_owned(), team.get("details")?.clone());
+    for key in ["transfers", "squad"] {
+        if let Some(value) = team.get(key) {
+            out.insert(key.to_owned(), value.clone());
+        }
+    }
+    let mut overview = Map::new();
+    if let Some(lineup) = team
+        .get("overview")
+        .and_then(|overview| overview.get("lastLineupStats"))
+    {
+        overview.insert("lastLineupStats".to_owned(), lineup.clone());
+    }
+    if let Some(rows) = find_team_form(team, team_id) {
+        overview.insert("teamForm".to_owned(), json!({ team_id.to_string(): rows }));
+    }
+    if !overview.is_empty() {
+        out.insert("overview".to_owned(), Value::Object(overview));
+    }
+    Some(Value::Object(out))
+}
+
+/// League payload from the `__NEXT_DATA__` blob of a rendered league page,
+/// trimmed to the details, table and stats links the caller needs.
+pub(crate) fn league_page_payload(html: &str, league_id: i64) -> Option<Value> {
+    let next = embedded_next_data(html)?;
+    let page = next.get("props")?.get("pageProps")?;
+    let details = page.get("details")?;
+    if details.get("id").and_then(lenient_int) != Some(league_id) {
+        return None;
+    }
+    let mut out = Map::new();
+    out.insert("details".to_owned(), details.clone());
+    for key in ["table", "stats"] {
+        if let Some(value) = page.get(key) {
+            out.insert(key.to_owned(), value.clone());
+        }
+    }
+    Some(Value::Object(out))
 }
 
 /// Canonical team name of a team payload (`details.name`, `name`, else `fallback`).
@@ -381,7 +467,7 @@ pub(crate) fn extract_squad_snapshot(data: &Value, team_id: i64, team_name: &str
         .and_then(|o| o.get("lastLineupStats"))
         .and_then(|l| l.get("formation"))
         .and_then(formation_label);
-    let source_url = team_api_url(team_id);
+    let source_url = team_page_url(team_id);
     let primary_league_id = data
         .get("details")
         .and_then(|d| d.get("primaryLeagueId"))
@@ -409,7 +495,7 @@ pub(crate) fn extract_shirt_number_updates(
     team_id: i64,
     team_name: &str,
 ) -> Vec<Transfer> {
-    let source_url = team_api_url(team_id);
+    let source_url = team_page_url(team_id);
     extract_squad_members(data, team_id, team_name)
         .into_iter()
         .filter(|member| member.shirt_number.is_some())
@@ -482,7 +568,7 @@ pub(crate) fn extract_captain(
         age: non_negative_u32(int_or_zero(member.get("age"))),
         nationality: trimmed(member.get("countryName")),
         source: "fotmob".to_owned(),
-        source_url: team_api_url(team_id),
+        source_url: team_page_url(team_id),
     })
 }
 
@@ -671,9 +757,17 @@ pub(crate) fn formation_from_match_page(html: &str, team_names: &[String]) -> Op
         .filter(|name| !name.trim().is_empty())
         .map(|name| fl_text::alnum_key(name))
         .collect();
+    let matches_team = |label: &str| {
+        let key = fl_text::alnum_key(label.trim());
+        known.contains(&key)
+            || key.chars().count() >= 5
+                && known
+                    .iter()
+                    .any(|name| name.starts_with(&key) || name.ends_with(&key))
+    };
     let text = visible_text(html);
     pattern
         .captures_iter(&text)
-        .find(|caps| known.contains(&fl_text::alnum_key(caps["team"].trim())))
+        .find(|caps| matches_team(&caps["team"]))
         .map(|caps| caps["formation"].to_owned())
 }

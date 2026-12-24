@@ -3,7 +3,8 @@
 //! Order: FotMob club pages (squads, transfers, captains) → global FotMob feed
 //! → supplemental sources (Wikipedia, Sortitoutsi, Transfermarkt, BeSoccer,
 //! Sofascore, Soccerway) → reconciliation → tactical profiles. A failed
-//! FotMob fetch aborts the run; supplemental sources are best-effort.
+//! FotMob feed fetch aborts the run; a failed club is skipped with a warning,
+//! and supplemental sources are best-effort.
 //! Cancellation is observed inside every request and backoff wait (through the
 //! HTTP client's token) and between providers.
 //!
@@ -235,10 +236,15 @@ pub async fn scrape(
         emit.counted(message, index, total);
     };
     let progress: ProgressFn<'_> = &progress;
-    let club_batch = fotmob
+    let club_scrape = fotmob
         .fetch_clubs(club_ids, &clubs_request, plan.now, Some(progress))
         .await
         .map_err(fotmob_failure)?;
+    for warning in club_scrape.warnings {
+        emit.say(format!("⚠ {warning}"));
+        warnings.push(warning);
+    }
+    let club_batch = club_scrape.result;
     emit.say(format!(
         "FotMob squads: {} squads, {} captain markers",
         club_batch.squad_snapshots.len(),
@@ -261,7 +267,7 @@ pub async fn scrape(
     if plan.club_filter.is_none() && parts.transfers {
         check()?;
         emit.say(format!("Fetching the live FotMob transfer feed ({cutoff})"));
-        let feed = fotmob
+        let feed = match fotmob
             .fetch_transfers(
                 &FeedRequest {
                     max_pages: None,
@@ -272,7 +278,18 @@ pub async fn scrape(
                 plan.now,
             )
             .await
-            .map_err(fotmob_failure)?;
+        {
+            Ok(feed) => feed,
+            Err(FotmobError::Cancelled) => return Err(cancelled()),
+            Err(error) => {
+                let warning = format!(
+                    "FotMob transfer feed unavailable; continuing with club pages and other sources: {error}"
+                );
+                emit.say(format!("⚠ {warning}"));
+                warnings.push(warning);
+                ScrapeResult::default()
+            }
+        };
         pending.extend(feed.pending_transfers);
         batches.push(feed.transfers);
 

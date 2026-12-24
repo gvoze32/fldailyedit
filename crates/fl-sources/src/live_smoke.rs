@@ -3,9 +3,10 @@
 //!
 //!     cargo test -p fl-sources live_feed_page -- --ignored
 
-use crate::fotmob::parse::parse_fotmob_item;
-use crate::fotmob::{DEFAULT_HEADERS, feed_url};
+use crate::fotmob::parse::{extract_squad_snapshot, parse_fotmob_item, payload_team_name};
+use crate::fotmob::{DEFAULT_HEADERS, feed_url, fetch_league_page, fetch_team_page};
 use crate::http::{HttpClient, Request, RetryPolicy};
+use crate::leagues::parse_league_teams;
 
 #[tokio::test]
 #[ignore = "needs network access"]
@@ -27,6 +28,27 @@ async fn live_feed_page() {
         "{parsed}/{} items parsed",
         items.len()
     );
+}
+
+/// Live fetch of the rendered team and league pages the scraper now reads.
+///
+///     cargo test -p fl-sources live_team_and_league_pages -- --ignored --nocapture
+#[tokio::test]
+#[ignore = "needs network access"]
+async fn live_team_and_league_pages() {
+    let client = HttpClient::live().expect("rustls client");
+    let team = fetch_team_page(&client, 9825).await.expect("team page");
+    let name = payload_team_name(&team, "9825");
+    assert_eq!(name, "Arsenal");
+    let snapshot = extract_squad_snapshot(&team, 9825, &name);
+    assert!(snapshot.complete, "{snapshot:?}");
+    assert_eq!(snapshot.primary_league_id, Some(47));
+    let league = fetch_league_page(&client, 47, None)
+        .await
+        .expect("league page");
+    let parsed = parse_league_teams(&league).expect("plain current table");
+    assert_eq!(parsed.name, "Premier League");
+    assert!(parsed.teams.contains_key(&9825));
 }
 
 /// Live crawl of the FotMob team sitemaps, compared with the recorded

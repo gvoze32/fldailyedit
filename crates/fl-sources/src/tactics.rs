@@ -13,12 +13,12 @@ use futures_util::future::join_all;
 use serde_json::{Map, Value, json};
 
 use crate::dates::{format_utc_iso, parse_strict_iso_datetime};
-use crate::fotmob::{DEFAULT_HEADERS, FotmobError};
+use crate::fotmob::parse::league_page_url;
+use crate::fotmob::{DEFAULT_HEADERS, FotmobError, fetch_league_page};
 use crate::http::{HttpClient, HttpError, Request, RetryPolicy};
 use crate::lenient::{finite_number, is_truthy, lenient_int, str_or_empty};
 use crate::model::{SquadSnapshot, TacticalUpdate};
 
-pub const LEAGUE_URL: &str = "https://www.fotmob.com/api/data/leagues";
 const CACHE_VERSION: i64 = 1;
 const CACHE_TTL: Duration = Duration::hours(20);
 const CACHE_MAX_AGE: Duration = Duration::days(60);
@@ -175,8 +175,8 @@ async fn fetch_league_entry(
     league_id: i64,
     now: DateTime<Utc>,
 ) -> Result<Value, FotmobError> {
-    let league_url = format!("{LEAGUE_URL}?id={league_id}&ccode3=GBR");
-    let league_payload = get_object(client, &league_url).await?;
+    let league_url = league_page_url(league_id);
+    let league_payload = fetch_league_page(client, league_id, Some(REQUEST_TIMEOUT)).await?;
     let (season, stat_urls) = league_stat_urls(&league_payload);
     if stat_urls.is_empty() {
         return Err(FotmobError::Incomplete(format!(

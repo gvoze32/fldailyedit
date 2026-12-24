@@ -1,11 +1,12 @@
 //! FotMob: the live transfer feed, per-club team payloads (transfers, squads,
 //! shirt numbers, captains, last lineup, formation) and their parsers.
 //!
-//! Failure policy: any failed *fetch* of the feed or of
-//! a requested club aborts the scrape with [`FotmobError::Incomplete`] — a
-//! partial snapshot must never be applied. A payload that *parses* oddly never
-//! aborts anything: the affected fields are simply missing (one shifted
-//! payload never kills every club's gather).
+//! Failure policy: a failed *fetch* of the feed still aborts the scrape with
+//! [`FotmobError::Incomplete`] — a partial feed snapshot must never be applied.
+//! A club whose payload cannot be fetched is skipped with a warning and the
+//! other clubs continue. A payload that *parses* oddly never aborts anything:
+//! the affected fields are simply missing (one shifted payload never kills
+//! every club's gather).
 
 pub(crate) mod cache;
 pub(crate) mod parse;
@@ -19,7 +20,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration as StdDuration;
 
 use chrono::{DateTime, Duration, Utc};
-use futures_util::future::try_join_all;
+use futures_util::future::join_all;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use tokio::sync::Semaphore;
@@ -29,10 +30,11 @@ pub use self::parse::window_disposition;
 use self::parse::{
     Disposition, extract_captain, extract_shirt_number_updates, extract_squad_snapshot,
     extract_transfers_from_team_data, formation_from_match_page, latest_team_match_page,
-    parse_fotmob_item, payload_team_name, team_api_url,
+    league_page_payload, league_page_url, parse_fotmob_item, payload_team_name, team_page_payload,
+    team_page_url,
 };
 use crate::dates::{DateError, DateRange, SinceDate, Window, resolve_date_range};
-use crate::http::{HttpClient, HttpError, Request, Response, RetryPolicy};
+use crate::http::{HttpClient, HttpError, Request, RetryPolicy};
 use crate::model::{CaptainUpdate, ScrapeResult, SquadSnapshot, Transfer, merge_transfers};
 
 pub const TRANSFERS_URL: &str = "https://www.fotmob.com/transfers";
@@ -50,8 +52,8 @@ pub const DEFAULT_HEADERS: [(&str, &str); 3] = [
     ("Referer", TRANSFERS_URL),
 ];
 
-/// Headers for rendered match pages (override Accept/Referer of the defaults).
-const PAGE_HEADERS: [(&str, &str); 2] = [
+/// Headers for rendered pages (override Accept/Referer of the defaults).
+pub(crate) const PAGE_HEADERS: [(&str, &str); 2] = [
     ("Accept", "text/html,application/xhtml+xml"),
     ("Referer", "https://www.fotmob.com/"),
 ];
@@ -91,6 +93,55 @@ fn map_http(error: HttpError, label: &str) -> FotmobError {
             FotmobError::Incomplete(format!("Error fetching {label}: {message}"))
         }
     }
+}
+
+/// Fetch a rendered HTML page with the shared browser headers.
+pub(crate) async fn fetch_page_html(
+    client: &HttpClient,
+    url: &str,
+    label: &str,
+    timeout: Option<StdDuration>,
+) -> Result<String, FotmobError> {
+    let mut request = Request::get(url)
+        .headers(DEFAULT_HEADERS)
+        .headers(PAGE_HEADERS);
+    if let Some(timeout) = timeout {
+        request = request.timeout(timeout);
+    }
+    let response = client
+        .execute(&request, &RetryPolicy::FOTMOB)
+        .await
+        .map_err(|error| map_http(error, label))?;
+    match response.status {
+        200 => Ok(response.text()),
+        status => Err(FotmobError::Incomplete(format!(
+            "{label} returned HTTP {status}"
+        ))),
+    }
+}
+
+pub(crate) async fn fetch_team_page(
+    client: &HttpClient,
+    team_id: i64,
+) -> Result<Value, FotmobError> {
+    let url = team_page_url(team_id);
+    let label = format!("FotMob team page {team_id}");
+    let html = fetch_page_html(client, &url, &label, None).await?;
+    team_page_payload(&html, team_id)
+        .ok_or_else(|| FotmobError::Incomplete(format!("{label} did not contain the team payload")))
+}
+
+pub(crate) async fn fetch_league_page(
+    client: &HttpClient,
+    league_id: i64,
+    timeout: Option<StdDuration>,
+) -> Result<Value, FotmobError> {
+    let url = league_page_url(league_id);
+    let label = format!("FotMob league page {league_id}");
+    let html = fetch_page_html(client, &url, &label, timeout).await?;
+    league_page_payload(&html, league_id).ok_or_else(|| {
+        FotmobError::Incomplete(format!("{label} did not contain the league payload"))
+    })
 }
 
 /// Tunables of a [`FotmobScraper`].
@@ -150,7 +201,15 @@ pub struct FotmobScraper {
 
 enum ObjectFetch {
     NotModified,
-    Object(Value, Response),
+    Object(Value),
+}
+
+/// Outcome of fetching the requested clubs, including warnings for clubs that
+/// were skipped because their payload could not be fetched.
+#[derive(Debug, Default)]
+pub struct ClubsScrape {
+    pub result: ScrapeResult,
+    pub warnings: Vec<String>,
 }
 
 struct ClubResult {
@@ -199,7 +258,7 @@ impl FotmobScraper {
                     .json()
                     .map_err(|e| FotmobError::Incomplete(format!("Error fetching {label}: {e}")))?;
                 if value.is_object() {
-                    Ok(ObjectFetch::Object(value, response))
+                    Ok(ObjectFetch::Object(value))
                 } else {
                     Err(FotmobError::Incomplete(format!(
                         "{label} returned a non-object JSON payload"
@@ -236,7 +295,7 @@ impl FotmobScraper {
             let label = format!("FotMob page {page}");
             let url = feed_url(page, request.popular_only);
             tracing::debug!("Fetching FotMob API page {page}: {url}");
-            let ObjectFetch::Object(data, _) = self.fetch_object(&url, &label, &[]).await? else {
+            let ObjectFetch::Object(data) = self.fetch_object(&url, &label, &[]).await? else {
                 return Err(FotmobError::Incomplete(format!(
                     "{label} returned HTTP 304"
                 )));
@@ -317,21 +376,34 @@ impl FotmobScraper {
         cache: &TeamPayloadCache,
         now: DateTime<Utc>,
     ) -> Result<Arc<Value>, FotmobError> {
-        let url = team_api_url(team_id);
-        let label = format!("FotMob team API {team_id}");
+        let url = team_page_url(team_id);
+        let label = format!("FotMob team page {team_id}");
         let conditional = cache.conditional_headers(team_id);
-        let fetched = self.fetch_object(&url, &label, &conditional).await?;
-        match fetched {
-            ObjectFetch::Object(data, response) => Ok(cache.update(team_id, data, &response, now)),
-            ObjectFetch::NotModified if !conditional.is_empty() => {
-                cache.touch(team_id, now).ok_or_else(|| {
-                    FotmobError::Incomplete(format!(
-                        "FotMob team cache {team_id} is not a JSON object"
-                    ))
-                })
+        let request = Request::get(&url)
+            .headers(DEFAULT_HEADERS)
+            .headers(PAGE_HEADERS)
+            .headers(conditional.iter().cloned())
+            .timeout(StdDuration::from_secs(30));
+        let response = self
+            .http
+            .execute(&request, &self.options.retry)
+            .await
+            .map_err(|error| map_http(error, &label))?;
+        match response.status {
+            304 if !conditional.is_empty() => cache.touch(team_id, now).ok_or_else(|| {
+                FotmobError::Incomplete(format!("FotMob team cache {team_id} is not a JSON object"))
+            }),
+            304 => Err(FotmobError::Incomplete(format!(
+                "{label} returned HTTP 304"
+            ))),
+            200 => {
+                let payload = team_page_payload(&response.text(), team_id).ok_or_else(|| {
+                    FotmobError::Incomplete(format!("{label} did not contain the team payload"))
+                })?;
+                Ok(cache.update(team_id, payload, &response, now))
             }
-            ObjectFetch::NotModified => Err(FotmobError::Incomplete(format!(
-                "FotMob team API {team_id} returned HTTP 304"
+            status => Err(FotmobError::Incomplete(format!(
+                "{label} returned HTTP {status}"
             ))),
         }
     }
@@ -404,16 +476,7 @@ impl FotmobScraper {
         let used_network = cached.is_none();
         let data = match cached {
             Some(data) => data,
-            None => {
-                self.fetch_team(team_id, run.cache, run.now)
-                    .await
-                    .map_err(|error| match error {
-                        FotmobError::Incomplete(message) => FotmobError::Incomplete(format!(
-                            "Club scrape incomplete at FotMob team {team_id}: {message}"
-                        )),
-                        other => other,
-                    })?
-            }
+            None => self.fetch_team(team_id, run.cache, run.now).await?,
         };
 
         let team_name = payload_team_name(&data, &team_id.to_string());
@@ -459,15 +522,16 @@ impl FotmobScraper {
     }
 
     /// Fetch cached team payloads for FotMob club ids and extract dated
-    /// transfers, squads, shirt numbers and captains. Any failed club aborts
-    /// the whole scrape. Only complete squads become snapshots.
+    /// transfers, squads, shirt numbers and captains. A club that fails to
+    /// fetch is skipped with a warning; only cancellation aborts the scrape.
+    /// Only complete squads become snapshots.
     pub async fn fetch_clubs(
         &self,
         club_ids: &[i64],
         request: &ClubsRequest,
         now: DateTime<Utc>,
         progress: Option<ProgressFn<'_>>,
-    ) -> Result<ScrapeResult, FotmobError> {
+    ) -> Result<ClubsScrape, FotmobError> {
         let mut seen = HashSet::new();
         let targets: Vec<i64> = club_ids
             .iter()
@@ -492,29 +556,51 @@ impl FotmobScraper {
             progress,
             skip_match_formations: request.skip_match_formations,
         };
-        let results = try_join_all(
-            targets
-                .iter()
-                .map(|team_id| self.fetch_club(&run, *team_id)),
-        )
+        let results = join_all(targets.iter().map(|&team_id| {
+            let run = &run;
+            async move {
+                let outcome = self.fetch_club(run, team_id).await;
+                if let Err(error) = &outcome
+                    && !matches!(error, FotmobError::Cancelled)
+                    && let Some(progress) = run.progress
+                {
+                    let done = run.done.fetch_add(1, Ordering::Relaxed) + 1;
+                    progress(
+                        &format!("FotMob squads — {team_id} (skipped)"),
+                        done,
+                        run.total,
+                    );
+                }
+                (team_id, outcome)
+            }
+        }))
         .await;
         cache.save();
-        let results = results?;
 
-        let mut out = ScrapeResult::default();
+        let mut out = ClubsScrape::default();
         let (mut transfers, mut pending, mut roster) = (Vec::new(), Vec::new(), Vec::new());
-        for club in results {
+        for (team_id, outcome) in results {
+            let club = match outcome {
+                Ok(club) => club,
+                Err(FotmobError::Cancelled) => return Err(FotmobError::Cancelled),
+                Err(FotmobError::Incomplete(message)) => {
+                    let warning = format!("Skipping FotMob club {team_id}: {message}");
+                    tracing::warn!("{warning}");
+                    out.warnings.push(warning);
+                    continue;
+                }
+            };
             transfers.extend(club.transfers);
             pending.extend(club.pending);
             roster.extend(club.roster_updates);
             if club.snapshot.complete {
-                out.squad_snapshots.push(club.snapshot);
+                out.result.squad_snapshots.push(club.snapshot);
             }
-            out.captain_updates.extend(club.captains);
+            out.result.captain_updates.extend(club.captains);
         }
-        out.transfers = merge_transfers(transfers);
-        out.roster_updates = merge_transfers(roster);
-        out.pending_transfers = merge_transfers(pending);
+        out.result.transfers = merge_transfers(transfers);
+        out.result.roster_updates = merge_transfers(roster);
+        out.result.pending_transfers = merge_transfers(pending);
         Ok(out)
     }
 }

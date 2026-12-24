@@ -1,10 +1,10 @@
 //! FotMob league membership: which league a team plays in this season, and
 //! which teams a league has this season.
 //!
-//! Both come from the endpoints the rest of the app already uses (team and
-//! league payloads), so a team's `primaryLeagueId` and a league's current
-//! table agree with what FotMob shows today. Anything that does not look
-//! like one plain, current-season league table is refused rather than guessed.
+//! Both come from the payloads embedded in FotMob's rendered team and league
+//! pages, so a team's `primaryLeagueId` and a league's current table agree
+//! with what FotMob shows today. Anything that does not look like one plain,
+//! current-season league table is refused rather than guessed.
 
 use std::collections::BTreeMap;
 
@@ -12,12 +12,10 @@ use futures_util::future::join_all;
 use futures_util::stream::{self, StreamExt};
 use serde_json::Value;
 
-use crate::fotmob::FotmobError;
+use crate::fotmob::{FotmobError, fetch_league_page, fetch_team_page};
 use crate::http::HttpClient;
 use crate::lenient::{lenient_int, str_or_empty};
-use crate::tactics::{LEAGUE_URL, get_object};
 
-const TEAM_URL: &str = "https://www.fotmob.com/api/data/teams";
 /// Team pages fetched at the same time.
 const TEAM_CONCURRENCY: usize = 4;
 
@@ -52,10 +50,7 @@ pub async fn fetch_team_leagues(
     team_ids: &[i64],
 ) -> Result<Vec<TeamLeague>, FotmobError> {
     let results: Vec<(i64, Result<Value, FotmobError>)> = stream::iter(team_ids.iter().copied())
-        .map(|team_id| async move {
-            let url = format!("{TEAM_URL}?id={team_id}");
-            (team_id, get_object(client, &url).await)
-        })
+        .map(|team_id| async move { (team_id, fetch_team_page(client, team_id).await) })
         .buffered(TEAM_CONCURRENCY)
         .collect()
         .await;
@@ -146,8 +141,7 @@ async fn fetch_league_teams(
     client: &HttpClient,
     league_id: i64,
 ) -> Result<LeagueTeams, FotmobError> {
-    let url = format!("{LEAGUE_URL}?id={league_id}&ccode3=GBR");
-    let payload = get_object(client, &url).await?;
+    let payload = fetch_league_page(client, league_id, None).await?;
     parse_league_teams(&payload).map_err(FotmobError::Incomplete)
 }
 
