@@ -20,7 +20,7 @@ use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use eframe::egui::{self, CentralPanel, Panel, RichText, ScrollArea, Ui};
-use fl_engine::api::{Environment, UpdateRequest};
+use fl_engine::api::{Championship, Environment, UpdateRequest};
 use fl_engine::locations::{self, SaveCandidate};
 
 use self::platform::Platform;
@@ -78,6 +78,10 @@ enum Background {
         generation: u64,
         save: SaveStatus,
         game: GameStatus,
+    },
+    Championships {
+        generation: u64,
+        result: Result<Vec<Championship>, String>,
     },
 }
 
@@ -229,8 +233,33 @@ impl App {
                     game,
                 } => {
                     if generation == self.setup.generation {
+                        let ready = matches!(save, SaveStatus::Ready { .. })
+                            && matches!(game, GameStatus::Usable { .. });
                         self.setup.save = save;
                         self.setup.game = game;
+                        if !ready {
+                            self.setup.championships_loading = false;
+                            self.setup.championships.clear();
+                            self.setup.selected_championships.clear();
+                            self.setup.championships_error = None;
+                        }
+                    }
+                }
+                Background::Championships { generation, result } => {
+                    if generation == self.setup.generation {
+                        self.setup.championships_loading = false;
+                        match result {
+                            Ok(list) => {
+                                self.setup.selected_championships = vec![true; list.len()];
+                                self.setup.championships = list;
+                                self.setup.championships_error = None;
+                            }
+                            Err(error) => {
+                                self.setup.championships.clear();
+                                self.setup.selected_championships.clear();
+                                self.setup.championships_error = Some(error);
+                            }
+                        }
                     }
                 }
             }
@@ -301,17 +330,40 @@ impl App {
         } else {
             GameStatus::Empty
         };
-        let (save, game) = (self.setup.save_path.clone(), self.setup.game_path.clone());
+        let both_chosen = self.setup.save_path.is_some() && self.setup.game_path.is_some();
+        self.setup.championships_loading = both_chosen;
+        if !both_chosen {
+            self.setup.championships.clear();
+            self.setup.selected_championships.clear();
+            self.setup.championships_error = None;
+        }
+        let (save_choice, game_choice) =
+            (self.setup.save_path.clone(), self.setup.game_path.clone());
         let sender = self.background_sender.clone();
         let wake = self.waker();
+        let engine = Arc::clone(&self.engine);
+        let env = self.env.clone();
         std::thread::spawn(move || {
-            let (save, game) = setup::probe(save.as_deref(), game.as_deref());
+            let (save, game) = setup::probe(save_choice.as_deref(), game_choice.as_deref());
+            let save_path = match (&save, &game) {
+                (SaveStatus::Ready { resolved, .. }, GameStatus::Usable { .. }) => {
+                    Some(resolved.clone())
+                }
+                _ => None,
+            };
             let _ = sender.send(Background::Probed {
                 generation,
                 save,
                 game,
             });
             wake();
+            if let Some(save_path) = save_path {
+                let result = engine
+                    .championships(&save_path, game_choice.as_deref(), &env)
+                    .map_err(|error| format!("{error:#}"));
+                let _ = sender.send(Background::Championships { generation, result });
+                wake();
+            }
         });
     }
 

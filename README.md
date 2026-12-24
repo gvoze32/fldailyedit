@@ -13,6 +13,12 @@ What it updates:
 
 The app updates itself when a new version is available.
 
+You can also update only some championships: expand **Championships** on the
+setup screen and untick the leagues you do not want (all are ticked by default).
+The list is loaded early, with a cached copy, and names come from FotMob. From
+the command line, `--championship 1,5` limits the update to those 1-based
+numbers from the list. League moves are skipped while a subset is selected.
+
 ## Project status
 
 FL Daily Edit is actively maintained. It is a local app: it updates your own

@@ -2,11 +2,13 @@
 //! then returns a canned result, honoring cancellation exactly like the real
 //! engine (`begin_commit` freezes the token).
 
+use std::path::Path;
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
 use fl_engine::api::{
-    CancelToken, Environment, ErrorCode, Progress, Stage, UpdateError, UpdateRequest, UpdateResult,
+    CancelToken, Championship, Environment, ErrorCode, Progress, Stage, UpdateError, UpdateRequest,
+    UpdateResult,
 };
 
 use crate::engine::Engine;
@@ -53,6 +55,7 @@ pub struct ScriptedEngine {
     steps: Vec<Step>,
     result: Result<UpdateResult, UpdateError>,
     log: String,
+    championships: Vec<Championship>,
 }
 
 impl ScriptedEngine {
@@ -61,11 +64,17 @@ impl ScriptedEngine {
             steps,
             result,
             log: String::new(),
+            championships: Vec::new(),
         }
     }
 
     pub fn with_log(mut self, log: impl Into<String>) -> Self {
         self.log = log.into();
+        self
+    }
+
+    pub fn with_championships(mut self, championships: Vec<Championship>) -> Self {
+        self.championships = championships;
         self
     }
 
@@ -128,5 +137,14 @@ impl Engine for ScriptedEngine {
 
     fn recent_log(&self, _env: &Environment, _count: usize) -> anyhow::Result<String> {
         Ok(self.log.clone())
+    }
+
+    fn championships(
+        &self,
+        _save_path: &Path,
+        _game_root: Option<&Path>,
+        _env: &Environment,
+    ) -> anyhow::Result<Vec<Championship>> {
+        Ok(self.championships.clone())
     }
 }

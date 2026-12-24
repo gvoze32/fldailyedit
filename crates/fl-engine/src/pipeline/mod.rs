@@ -36,6 +36,7 @@ use crate::paths::StatePaths;
 use crate::planning::{
     self, HistoryEntry, Plan, PlanInput, SkippedTransfer as PlannedSkip, sort_events,
 };
+use crate::preview::{self, PreviewCache};
 use crate::report::{self, SkippedRow, read_skipped, sort_skipped};
 use crate::scrape::{Emit, ScrapePlan, Scraped, needs_club_pages, scrape};
 use crate::services::Services;
@@ -87,10 +88,33 @@ pub fn run_update_with(
     progress: &mut dyn FnMut(Progress),
     cancel: &CancelToken,
 ) -> Result<UpdateResult, UpdateError> {
+    let cache = PreviewCache::new();
+    run_update_with_cache(request, env, services, progress, cancel, &cache)
+}
+
+/// [`run_update_with`] reusing the fetched data of an immediately preceding
+/// preview with the same request (except `dry_run`).
+pub fn run_update_with_cache(
+    request: &UpdateRequest,
+    env: &Environment,
+    services: &Services,
+    progress: &mut dyn FnMut(Progress),
+    cancel: &CancelToken,
+    cache: &PreviewCache,
+) -> Result<UpdateResult, UpdateError> {
+    let key = preview::key(request, env);
     let mut reporter = Reporter::new(progress);
     let paths = StatePaths::new(&env.state_dir);
     let mut run = Run::start(request, &paths, services, &mut reporter, cancel)?;
-    let result = run.finish(request, &paths, services, &mut reporter, cancel);
+    let result = run.finish(
+        request,
+        &paths,
+        services,
+        &mut reporter,
+        cancel,
+        cache,
+        &key,
+    );
     if result.is_ok() {
         reporter.say(Stage::Complete, "Update complete");
     }
@@ -147,6 +171,7 @@ impl Run {
         Ok(Self { prepared, context })
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn finish(
         &mut self,
         request: &UpdateRequest,
@@ -154,15 +179,28 @@ impl Run {
         services: &Services,
         reporter: &mut Reporter<'_>,
         cancel: &CancelToken,
+        cache: &PreviewCache,
+        cache_key: &str,
     ) -> Result<UpdateResult, UpdateError> {
         let mut warnings = std::mem::take(&mut self.context.warnings);
 
-        // Fetch.
+        // Fetch. An update immediately after its preview reuses what the
+        // preview already downloaded.
         reporter.say(Stage::Fetching, fetch_label(&request.parts));
+        let fetched = if request.dry_run {
+            let scraped = self.fetch(request, paths, services, reporter, cancel)?;
+            cache.store(cache_key.to_owned(), scraped.clone());
+            scraped
+        } else if let Some(scraped) = cache.take(cache_key) {
+            reporter.say(Stage::Fetching, "Using downloaded data from preview");
+            scraped
+        } else {
+            self.fetch(request, paths, services, reporter, cancel)?
+        };
         let Scraped {
             result: mut scraped,
             warnings: scrape_warnings,
-        } = self.fetch(request, paths, services, reporter, cancel)?;
+        } = fetched;
         warnings.extend(scrape_warnings);
         cancel.check(Stage::Fetching)?;
         sort_events(&mut scraped.transfers);
@@ -271,26 +309,33 @@ impl Run {
         // the transfer rounds above. Trouble reaching FotMob only warns.
         let mut league_moves = Vec::new();
         if request.parts.leagues {
-            match leagues::run(
-                &mut self.prepared.edit,
-                &self.context.identity,
-                services,
-                reporter,
-                cancel,
-                request.dry_run,
-            ) {
-                Ok(moved) => {
-                    warnings.extend(moved.warnings);
-                    applied.counts.league_moves =
-                        u32::try_from(moved.moves.len()).unwrap_or(u32::MAX);
-                    league_moves = moved.moves;
+            if self.context.club_ids.len() < self.prepared.edit.club_team_ids().len() {
+                let warning =
+                    "League moves skipped when updating only selected championships".to_owned();
+                reporter.say(Stage::Applying, format!("⚠ {warning}"));
+                warnings.push(warning);
+            } else {
+                match leagues::run(
+                    &mut self.prepared.edit,
+                    &self.context.identity,
+                    services,
+                    reporter,
+                    cancel,
+                    request.dry_run,
+                ) {
+                    Ok(moved) => {
+                        warnings.extend(moved.warnings);
+                        applied.counts.league_moves =
+                            u32::try_from(moved.moves.len()).unwrap_or(u32::MAX);
+                        league_moves = moved.moves;
+                    }
+                    Err(error) => {
+                        self.rollback();
+                        return Err(error);
+                    }
                 }
-                Err(error) => {
-                    self.rollback();
-                    return Err(error);
-                }
+                cancel.check(Stage::Applying)?;
             }
-            cancel.check(Stage::Applying)?;
         }
 
         let skipped = if request.parts.transfers {
@@ -464,6 +509,7 @@ impl Run {
             .identity
             .entries()
             .iter()
+            .filter(|entry| self.context.club_ids.contains(&entry.pes_team_id))
             .map(|entry| entry.fotmob_id)
             .collect();
         bound.sort_unstable();

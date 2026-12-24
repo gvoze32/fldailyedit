@@ -612,6 +612,7 @@ mod tests {
         let answer = |team_id, league_id, country: &str| TeamLeague {
             team_id,
             league_id,
+            league_name: String::new(),
             country: country.into(),
         };
         let mixed = [

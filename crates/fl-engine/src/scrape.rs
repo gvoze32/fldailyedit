@@ -54,7 +54,7 @@ pub struct ScrapePlan {
 }
 
 /// Outcome of the fetch stage; transfers are reconciled but not yet ordered.
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 pub struct Scraped {
     pub result: ScrapeResult,
     /// Non-fatal problems worth showing (unavailable supplemental sources...).

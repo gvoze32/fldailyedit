@@ -185,6 +185,7 @@ impl Workdir {
                 leagues: false,
                 ..UpdateParts::FULL
             },
+            championships: None,
         }
     }
 
