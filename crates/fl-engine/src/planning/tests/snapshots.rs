@@ -1,6 +1,6 @@
 //! Scenarios for moves and releases derived from complete live squads.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use fl_sources::model::{SquadMember, Transfer, TransferType};
 
@@ -578,6 +578,31 @@ fn complete_squad_snapshot_releases_stale_current_roster_player() {
         &HashMap::new(),
     );
     assert_eq!(actions(&output), vec![("release", Some(10))]);
+}
+
+#[test]
+fn snapshot_does_not_release_player_protected_as_youth() {
+    let current_ids = roster(3001..3018);
+    let matcher = matcher_owned(
+        &named("Player", current_ids.iter().copied()),
+        HashMap::new(),
+        &[("Example FC", 10)],
+    );
+    let members = squad(
+        "Player",
+        current_ids[..current_ids.len() - 1].iter().copied(),
+        |index| 5000 + index as i64,
+    );
+
+    let club_identity = identity(&[(42, 10)], Some(&matcher));
+    let mut run = MatchRun::new(&matcher, vec![(10, current_ids.clone())], &[10]);
+    run.identity = Some(&club_identity);
+    run.snapshots = vec![snapshot("Example FC", 42, members)];
+    run.player_names = labels("Player", current_ids.iter().copied());
+    run.release_protected = HashSet::from([3017]);
+    let matched = run.run().matched;
+
+    assert!(matched.is_empty(), "unexpected releases: {matched:?}");
 }
 
 // py: test_snapshot_exact_name_survives_position_label_mismatch

@@ -38,6 +38,8 @@ pub struct MatchInput<'a> {
     /// Derive moves and releases from complete live squads (a transfer
     /// source). Off: snapshots only identify players.
     pub squad_moves: bool,
+    /// Players who must never be released from a live-squad snapshot.
+    pub release_protected: &'a HashSet<u32>,
 }
 
 /// Matching-stage diagnostics.
@@ -610,7 +612,13 @@ pub fn match_transfers_statefully(input: &MatchInput<'_>) -> MatchOutput {
             &coverage,
             &mut report.skipped,
         );
-        append_current_squad_releases(&mut matched, &sim, &coverage, input.player_names);
+        append_current_squad_releases(
+            &mut matched,
+            &sim,
+            &coverage,
+            input.player_names,
+            input.release_protected,
+        );
     }
     report.fotmob_player_ids = book.fotmob_to_pes;
     MatchOutput { matched, report }

@@ -566,6 +566,7 @@ fn run_scenario(scenario: &str, scenario_dir: &Path, local_dir: &Path, plan_path
         player_names: dump_names,
         team_shirt_numbers: Some(&shirt_numbers),
         squad_moves: true,
+        release_protected: &HashSet::new(),
     });
     let mut baseline = Baseline::new();
     let rust: Vec<Value> = out.matched.iter().map(match_json).collect();
@@ -675,6 +676,7 @@ fn run_scenario(scenario: &str, scenario_dir: &Path, local_dir: &Path, plan_path
         allow_overflow_release: allow_overflow,
         today: plan["today"].as_str().unwrap().parse().unwrap(),
         squad_moves: true,
+        release_protected: &HashSet::new(),
     });
     let rust: Vec<Value> = planned
         .skipped

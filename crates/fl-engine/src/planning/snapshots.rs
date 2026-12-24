@@ -403,6 +403,7 @@ pub fn append_current_squad_releases(
     sim: &RosterSim,
     coverage: &CoverageSet<'_>,
     player_names: &HashMap<u32, String>,
+    release_protected: &HashSet<u32>,
 ) {
     let mut released_routes: HashSet<(u32, u32)> = matched
         .iter()
@@ -441,7 +442,8 @@ pub fn append_current_squad_releases(
             .collect();
         leaving.sort_unstable();
         for player_id in leaving {
-            if released_routes.contains(&(player_id, team_id))
+            if release_protected.contains(&player_id)
+                || released_routes.contains(&(player_id, team_id))
                 || protected_destination_ids
                     .get(&team_id)
                     .is_some_and(|p| p.contains(&player_id))

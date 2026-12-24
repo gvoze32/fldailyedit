@@ -244,6 +244,7 @@ pub struct MatchRun<'a> {
     pub snapshots: Vec<SquadSnapshot>,
     pub player_names: HashMap<u32, String>,
     pub shirt_numbers: Option<crate::planning::ShirtNumbers>,
+    pub release_protected: HashSet<u32>,
 }
 
 impl<'a> MatchRun<'a> {
@@ -259,6 +260,7 @@ impl<'a> MatchRun<'a> {
             snapshots: Vec::new(),
             player_names: HashMap::new(),
             shirt_numbers: None,
+            release_protected: HashSet::new(),
         }
     }
 
@@ -275,6 +277,7 @@ impl<'a> MatchRun<'a> {
             player_names: &self.player_names,
             team_shirt_numbers: self.shirt_numbers.as_ref(),
             squad_moves: true,
+            release_protected: &self.release_protected,
         })
     }
 }

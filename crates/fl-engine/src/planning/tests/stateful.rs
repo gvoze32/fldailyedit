@@ -1,7 +1,7 @@
 //! Behavior pinned by the Rust planner alone: loan markers, inferred sources,
 //! retryable skips, ambiguous shirt numbers and the canonical event order.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use fl_sources::model::{ScrapeResult, Transfer, TransferType};
 
@@ -232,6 +232,7 @@ fn ambiguous_shirt_numbers_are_reported_as_skipped_rows() {
         allow_overflow_release: true,
         today: chrono::NaiveDate::from_ymd_opt(2026, 10, 24).unwrap(),
         squad_moves: true,
+        release_protected: &HashSet::new(),
     });
     assert_eq!(plan.counts.duplicate_shirt_dropped, 2);
     assert!(plan.roster_actions.is_empty());
