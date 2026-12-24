@@ -40,12 +40,16 @@ fn embedded_next_data(html: &str) -> Option<Value> {
 fn find_team_form(value: &Value, team_id: i64) -> Option<Value> {
     match value {
         Value::Object(map) => {
-            if let Some(rows) = map
-                .get("teamForm")
-                .and_then(|forms| forms.get(team_id.to_string()))
-                .filter(|rows| rows.is_array())
-            {
-                return Some(rows.clone());
+            if let Some(forms) = map.get("teamForm") {
+                if let Some(rows) = forms
+                    .get(team_id.to_string())
+                    .filter(|rows| rows.is_array())
+                {
+                    return Some(rows.clone());
+                }
+                if forms.is_array() {
+                    return Some(forms.clone());
+                }
             }
             map.values()
                 .find_map(|nested| find_team_form(nested, team_id))
@@ -753,9 +757,17 @@ pub(crate) fn formation_from_match_page(html: &str, team_names: &[String]) -> Op
         .filter(|name| !name.trim().is_empty())
         .map(|name| fl_text::alnum_key(name))
         .collect();
+    let matches_team = |label: &str| {
+        let key = fl_text::alnum_key(label.trim());
+        known.contains(&key)
+            || key.chars().count() >= 5
+                && known
+                    .iter()
+                    .any(|name| name.starts_with(&key) || name.ends_with(&key))
+    };
     let text = visible_text(html);
     pattern
         .captures_iter(&text)
-        .find(|caps| known.contains(&fl_text::alnum_key(caps["team"].trim())))
+        .find(|caps| matches_team(&caps["team"]))
         .map(|caps| caps["formation"].to_owned())
 }

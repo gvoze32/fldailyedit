@@ -589,6 +589,11 @@ fn match_page_formation_requires_a_named_team_summary() {
         formation_from_match_page(html, &["Missing FC".to_owned()]),
         None
     );
+    let shortened = r"<html><main><p>Hove Albion (4-2-3-1): starting players</p></main></html>";
+    assert_eq!(
+        formation_from_match_page(shortened, &["Brighton & Hove Albion".to_owned()]).as_deref(),
+        Some("4-2-3-1")
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -674,6 +679,29 @@ fn rendered_team_page_payload_is_extracted_and_trimmed() {
     );
     assert!(team_page_payload(&html, 99).is_none());
     assert!(team_page_payload("<html></html>", 42).is_none());
+}
+
+#[test]
+fn rendered_team_page_keeps_the_team_form_list_for_match_pages() {
+    let mut body = club_payload(42);
+    body["overview"]["teamForm"] = json!([
+        {"resultString": "W", "linkToMatch": "/matches/example/abc#123",
+         "tooltipText": {"utcTime": "2026-09-20T12:00:00Z", "homeTeamId": 42,
+                         "awayTeamId": 7, "homeTeam": "Example FC", "awayTeam": "Other FC"}},
+    ]);
+    let html = team_page_html(42, &body);
+    let page = team_page_payload(&html, 42).unwrap();
+    assert_eq!(
+        page.pointer("/overview/teamForm/42/0/resultString"),
+        Some(&json!("W"))
+    );
+    assert_eq!(
+        latest_team_match_page(&page, 42),
+        Some((
+            "https://www.fotmob.com/matches/example/abc".to_owned(),
+            Some("Example FC".to_owned())
+        ))
+    );
 }
 
 #[test]
