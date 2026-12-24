@@ -91,6 +91,44 @@ fn cancel_before_commit_writes_nothing() {
 }
 
 #[test]
+fn update_after_preview_reuses_the_preview_fetch() {
+    let Some((scenario, workdir)) = small() else {
+        return;
+    };
+    let cache = fl_engine::PreviewCache::new();
+    let mut preview_request = workdir.request(&scenario);
+    preview_request.dry_run = true;
+    let preview = fl_engine::run_update_with_cache(
+        &preview_request,
+        &workdir.environment(),
+        &workdir.services(&scenario),
+        &mut |_| {},
+        &CancelToken::new(),
+        &cache,
+    )
+    .unwrap();
+    assert_eq!(preview.outcome, Outcome::Preview);
+
+    let mut progress = Vec::new();
+    let update = fl_engine::run_update_with_cache(
+        &workdir.request(&scenario),
+        &workdir.environment(),
+        &workdir.services(&scenario),
+        &mut |event| progress.push(event.message),
+        &CancelToken::new(),
+        &cache,
+    )
+    .unwrap();
+    assert_eq!(update.outcome, Outcome::Updated);
+    assert!(
+        progress
+            .iter()
+            .any(|message| message == "Using downloaded data from preview"),
+        "{progress:?}"
+    );
+}
+
+#[test]
 fn dry_run_writes_nothing_anywhere() {
     let Some((scenario, workdir)) = small() else {
         return;

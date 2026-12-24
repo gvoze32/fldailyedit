@@ -11,10 +11,14 @@ use crate::engine::Engine;
 
 /// The engine the app ships with.
 pub fn engine() -> Arc<dyn Engine> {
-    Arc::new(LinkedEngine)
+    Arc::new(LinkedEngine {
+        preview: fl_engine::PreviewCache::new(),
+    })
 }
 
-struct LinkedEngine;
+struct LinkedEngine {
+    preview: fl_engine::PreviewCache,
+}
 
 impl Engine for LinkedEngine {
     fn run(
@@ -24,7 +28,14 @@ impl Engine for LinkedEngine {
         progress: &mut dyn FnMut(Progress),
         cancel: &CancelToken,
     ) -> Result<UpdateResult, UpdateError> {
-        fl_engine::run_update(request, env, progress, cancel)
+        fl_engine::run_update_with_cache(
+            request,
+            env,
+            &fl_engine::Services::live(),
+            progress,
+            cancel,
+            &self.preview,
+        )
     }
 
     fn recent_log(&self, env: &Environment, count: usize) -> anyhow::Result<String> {
