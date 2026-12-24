@@ -271,26 +271,33 @@ impl Run {
         // the transfer rounds above. Trouble reaching FotMob only warns.
         let mut league_moves = Vec::new();
         if request.parts.leagues {
-            match leagues::run(
-                &mut self.prepared.edit,
-                &self.context.identity,
-                services,
-                reporter,
-                cancel,
-                request.dry_run,
-            ) {
-                Ok(moved) => {
-                    warnings.extend(moved.warnings);
-                    applied.counts.league_moves =
-                        u32::try_from(moved.moves.len()).unwrap_or(u32::MAX);
-                    league_moves = moved.moves;
+            if self.context.club_ids.len() < self.prepared.edit.club_team_ids().len() {
+                let warning =
+                    "League moves skipped when updating only selected championships".to_owned();
+                reporter.say(Stage::Applying, format!("⚠ {warning}"));
+                warnings.push(warning);
+            } else {
+                match leagues::run(
+                    &mut self.prepared.edit,
+                    &self.context.identity,
+                    services,
+                    reporter,
+                    cancel,
+                    request.dry_run,
+                ) {
+                    Ok(moved) => {
+                        warnings.extend(moved.warnings);
+                        applied.counts.league_moves =
+                            u32::try_from(moved.moves.len()).unwrap_or(u32::MAX);
+                        league_moves = moved.moves;
+                    }
+                    Err(error) => {
+                        self.rollback();
+                        return Err(error);
+                    }
                 }
-                Err(error) => {
-                    self.rollback();
-                    return Err(error);
-                }
+                cancel.check(Stage::Applying)?;
             }
-            cancel.check(Stage::Applying)?;
         }
 
         let skipped = if request.parts.transfers {
@@ -464,6 +471,7 @@ impl Run {
             .identity
             .entries()
             .iter()
+            .filter(|entry| self.context.club_ids.contains(&entry.pes_team_id))
             .map(|entry| entry.fotmob_id)
             .collect();
         bound.sort_unstable();

@@ -52,6 +52,13 @@ impl StatePaths {
         self.root.join("storage").join("fotmob_tactics_cache.json")
     }
 
+    /// Resolved championship list of one save.
+    pub fn championships_cache(&self, save_scope: &str) -> PathBuf {
+        self.root
+            .join("storage")
+            .join(format!("championships-{}.json", scope_key(save_scope)))
+    }
+
     /// Reports of the latest run for one save.
     pub fn reports_dir(&self, save_scope: &str) -> PathBuf {
         self.root.join("reports").join(scope_key(save_scope))

@@ -541,6 +541,7 @@ mod tests {
             release_policy: None,
             dry_run: false,
             parts: fl_engine::api::UpdateParts::FULL,
+            championships: None,
         }
     }
 

@@ -156,6 +156,10 @@ pub struct RunArgs {
     /// Update only these parts, comma separated (default: everything)
     #[arg(long, value_enum, value_name = "PARTS", value_delimiter = ',')]
     pub only: Vec<PartArg>,
+    /// Only update clubs in these championships, comma separated (1-based
+    /// indices from the setup list; default: all)
+    #[arg(long, value_name = "INDEX", value_delimiter = ',')]
+    pub championships: Vec<usize>,
 }
 
 fn parse_date(text: &str) -> Result<NaiveDate, String> {
@@ -195,6 +199,12 @@ impl RunArgs {
             release_policy: self.release_policy.clone(),
             dry_run: self.dry_run,
             parts: parts_of(&self.only),
+            championships: (!self.championships.is_empty()).then(|| {
+                self.championships
+                    .iter()
+                    .map(|index| index.saturating_sub(1))
+                    .collect()
+            }),
         }
     }
 }

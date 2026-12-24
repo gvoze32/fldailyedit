@@ -1,9 +1,10 @@
 //! The one place that decides which [`Engine`] the shipped binary uses.
 
+use std::path::Path;
 use std::sync::Arc;
 
 use fl_engine::api::{
-    CancelToken, Environment, Progress, UpdateError, UpdateRequest, UpdateResult,
+    CancelToken, Championship, Environment, Progress, UpdateError, UpdateRequest, UpdateResult,
 };
 
 use crate::engine::Engine;
@@ -31,5 +32,15 @@ impl Engine for LinkedEngine {
         Ok(fl_engine::log::TransferLog::new(path)
             .summary_lines(count)
             .join("\n"))
+    }
+
+    fn championships(
+        &self,
+        save_path: &Path,
+        game_root: Option<&Path>,
+        env: &Environment,
+    ) -> anyhow::Result<Vec<Championship>> {
+        fl_engine::championships::list(save_path, game_root, env)
+            .map_err(|error| anyhow::anyhow!(error.message))
     }
 }

@@ -26,11 +26,13 @@ const TEAM_CONCURRENCY: usize = 4;
 pub struct TeamLeague {
     pub team_id: i64,
     pub league_id: i64,
+    /// Display name of the league (`details.primaryLeagueName`).
+    pub league_name: String,
     /// FotMob country code of the team (`ENG`), empty when absent.
     pub country: String,
 }
 
-/// `details.primaryLeagueId` and `details.country` of a team payload.
+/// `details.primaryLeagueId`, `primaryLeagueName` and `country` of a team payload.
 pub fn parse_team_league(team_id: i64, payload: &Value) -> Option<TeamLeague> {
     let details = payload.get("details")?;
     let league_id = details
@@ -40,6 +42,9 @@ pub fn parse_team_league(team_id: i64, payload: &Value) -> Option<TeamLeague> {
     Some(TeamLeague {
         team_id,
         league_id,
+        league_name: str_or_empty(details.get("primaryLeagueName"))
+            .trim()
+            .to_owned(),
         country: str_or_empty(details.get("country")).trim().to_owned(),
     })
 }
@@ -215,12 +220,15 @@ mod tests {
 
     #[test]
     fn a_team_names_its_primary_league_and_country() {
-        let payload = json!({"details": {"primaryLeagueId": 48, "country": "ENG"}});
+        let payload = json!({"details": {
+            "primaryLeagueId": 48, "primaryLeagueName": " EFL Championship ", "country": "ENG"
+        }});
         assert_eq!(
             parse_team_league(8602, &payload),
             Some(TeamLeague {
                 team_id: 8602,
                 league_id: 48,
+                league_name: "EFL Championship".into(),
                 country: "ENG".into()
             })
         );

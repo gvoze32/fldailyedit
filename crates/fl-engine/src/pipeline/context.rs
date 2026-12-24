@@ -45,6 +45,48 @@ fn matching_failed(message: String) -> UpdateError {
     )
 }
 
+fn selected_club_ids(
+    edit: &fl_save::edit_file::EditFile,
+    selected: Option<&[usize]>,
+    all: &HashSet<u32>,
+) -> Result<HashSet<u32>, UpdateError> {
+    let Some(selected) = selected else {
+        return Ok(all.clone());
+    };
+    if selected.is_empty() {
+        return Err(fail(
+            ErrorCode::InvalidSave,
+            Stage::Validating,
+            "No championships were selected for this update",
+        ));
+    }
+    let divisions = edit.league_divisions();
+    let mut ids = HashSet::new();
+    for &index in selected {
+        let division = divisions.get(index).ok_or_else(|| {
+            fail(
+                ErrorCode::InvalidSave,
+                Stage::Validating,
+                format!("Championship {index} does not exist in this save"),
+            )
+        })?;
+        ids.extend(
+            division
+                .iter()
+                .copied()
+                .filter(|team_id| all.contains(team_id)),
+        );
+    }
+    if ids.is_empty() {
+        return Err(fail(
+            ErrorCode::InvalidSave,
+            Stage::Validating,
+            "The selected championships contain no clubs in this save",
+        ));
+    }
+    Ok(ids)
+}
+
 /// The failure for game data that is absent or does not belong to the save.
 /// Every save reads its players and clubs from the game's own database files.
 fn native_missing(problem: String, game_root: Option<&Path>, warnings: &[String]) -> UpdateError {
@@ -183,7 +225,12 @@ pub(crate) fn load(
 
     let teams = native.team_bin.as_ref().map(|t| &*t.database);
     let database = build_match_database(&prepared.edit, Some(&*native_players), teams);
-    let club_ids: HashSet<u32> = prepared.edit.club_team_ids().iter().copied().collect();
+    let all_club_ids: HashSet<u32> = prepared.edit.club_team_ids().iter().copied().collect();
+    let club_ids = selected_club_ids(
+        &prepared.edit,
+        request.championships.as_deref(),
+        &all_club_ids,
+    )?;
 
     // Club identity binds save clubs to FotMob ids through FotMob's team list,
     // which is downloaded (or read from the state directory) here, before any

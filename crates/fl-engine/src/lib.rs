@@ -1,5 +1,6 @@
 pub mod api;
 pub mod backup;
+pub mod championships;
 pub mod club_identity;
 pub mod game_coverage;
 pub mod locations;

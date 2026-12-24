@@ -4,8 +4,10 @@
 //! implementation the shipped binary uses. Tests and demos drive the same
 //! screens with [`crate::scripted::ScriptedEngine`].
 
+use std::path::Path;
+
 use fl_engine::api::{
-    CancelToken, Environment, Progress, UpdateError, UpdateRequest, UpdateResult,
+    CancelToken, Championship, Environment, Progress, UpdateError, UpdateRequest, UpdateResult,
 };
 
 pub trait Engine: Send + Sync {
@@ -22,4 +24,14 @@ pub trait Engine: Send + Sync {
 
     /// The last `count` entries of the transfer log, formatted for a terminal.
     fn recent_log(&self, env: &Environment, count: usize) -> anyhow::Result<String>;
+
+    /// The championships (league divisions) of a save, for the setup screen.
+    fn championships(
+        &self,
+        _save_path: &Path,
+        _game_root: Option<&Path>,
+        _env: &Environment,
+    ) -> anyhow::Result<Vec<Championship>> {
+        Ok(Vec::new())
+    }
 }

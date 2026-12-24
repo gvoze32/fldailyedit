@@ -4,7 +4,7 @@
 use std::path::{Path, PathBuf};
 
 use eframe::egui::{self, RichText, TextEdit, Ui, vec2};
-use fl_engine::api::{UpdateParts, UpdateRequest, Window};
+use fl_engine::api::{Championship, UpdateParts, UpdateRequest, Window};
 use fl_engine::game_coverage::{self, GameCoverage};
 use fl_engine::locations::{self, SaveCandidate, SaveInfo};
 
@@ -46,6 +46,7 @@ pub enum Blocker {
     GameFolderInvalid,
     GameFilesMismatch,
     NothingSelected,
+    NoChampionshipSelected,
 }
 
 impl Blocker {
@@ -66,6 +67,7 @@ impl Blocker {
                 "The game files do not match this save. See the game folder above.".into()
             }
             Self::NothingSelected => "Tick at least one thing to update.".into(),
+            Self::NoChampionshipSelected => "Tick at least one championship to update.".into(),
         }
     }
 }
@@ -88,6 +90,13 @@ pub struct SetupState {
     pub custom: bool,
     /// The parts picked when `custom` (kept while a full update is chosen).
     pub parts: UpdateParts,
+    /// Championships (league divisions) of the chosen save, loaded early.
+    pub championships: Vec<Championship>,
+    /// One flag per championship; all selected by default.
+    pub selected_championships: Vec<bool>,
+    pub championships_open: bool,
+    pub championships_loading: bool,
+    pub championships_error: Option<String>,
 }
 
 impl SetupState {
@@ -109,6 +118,11 @@ impl SetupState {
             focus_game_folder: false,
             custom: false,
             parts: UpdateParts::FULL,
+            championships: Vec::new(),
+            selected_championships: Vec::new(),
+            championships_open: false,
+            championships_loading: false,
+            championships_error: None,
         }
     }
 
@@ -146,6 +160,15 @@ impl SetupState {
         if self.custom && !self.parts.any() {
             blockers.push(Blocker::NothingSelected);
         }
+        if !self.championships.is_empty()
+            && self.selected_championships.len() == self.championships.len()
+            && self
+                .selected_championships
+                .iter()
+                .all(|selected| !*selected)
+        {
+            blockers.push(Blocker::NoChampionshipSelected);
+        }
         blockers.dedup();
         blockers
     }
@@ -161,6 +184,24 @@ impl SetupState {
 
     pub fn ready(&self) -> bool {
         self.blockers().is_empty()
+    }
+
+    /// Selected championship indices, or `None` when every championship is
+    /// selected (or the list is not available yet).
+    pub fn chosen_championships(&self) -> Option<Vec<usize>> {
+        if self.championships.is_empty()
+            || self.selected_championships.len() != self.championships.len()
+            || self.selected_championships.iter().all(|selected| *selected)
+        {
+            return None;
+        }
+        Some(
+            self.championships
+                .iter()
+                .zip(&self.selected_championships)
+                .filter_map(|(championship, selected)| selected.then_some(championship.index))
+                .collect(),
+        )
     }
 
     /// The engine request for the current choices, or `None` while blocked.
@@ -186,6 +227,7 @@ impl SetupState {
             release_policy: None,
             dry_run,
             parts: self.chosen_parts(),
+            championships: self.chosen_championships(),
         })
     }
 }
@@ -270,6 +312,7 @@ pub fn ui(ui: &mut Ui, state: &mut SetupState, actions: &mut Vec<Action>) {
     game_card(ui, state, actions);
     ui.add_space(10.0);
     update_choice(ui, state);
+    championships_choice(ui, state);
     ui.add_space(10.0);
 
     let blockers = state.blockers();
@@ -482,6 +525,76 @@ fn update_choice(ui: &mut Ui, state: &mut SetupState) {
     });
 }
 
+/// Collapsed championship picker: all selected by default, expand to choose a
+/// subset of the save's leagues.
+fn championships_choice(ui: &mut Ui, state: &mut SetupState) {
+    if state.championships_loading {
+        ui.horizontal(|ui| {
+            ui.add(egui::Spinner::new().size(14.0).color(theme::accent(ui)));
+            ui.label(RichText::new("Loading championships…").color(theme::muted(ui)));
+        });
+        return;
+    }
+    if let Some(error) = &state.championships_error {
+        ui.label(
+            RichText::new(format!(
+                "Championships unavailable; all will be updated ({error})"
+            ))
+            .small()
+            .color(theme::muted(ui)),
+        );
+        return;
+    }
+    if state.championships.is_empty() {
+        return;
+    }
+    let selected = state
+        .selected_championships
+        .iter()
+        .filter(|selected| **selected)
+        .count();
+    let summary = if selected == state.championships.len() {
+        format!("Championships (all {})", state.championships.len())
+    } else {
+        format!(
+            "Championships ({selected} of {})",
+            state.championships.len()
+        )
+    };
+    let header = egui::CollapsingHeader::new(RichText::new(summary).strong())
+        .id_salt("championships_picker")
+        .open(Some(state.championships_open))
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                if ui.small_button("Select all").clicked() {
+                    state.selected_championships.fill(true);
+                }
+                if ui.small_button("Clear").clicked() {
+                    state.selected_championships.fill(false);
+                }
+            });
+            for (championship, selected) in state
+                .championships
+                .iter()
+                .zip(state.selected_championships.iter_mut())
+            {
+                let country = if championship.country.is_empty() {
+                    String::new()
+                } else {
+                    format!(" · {}", championship.country)
+                };
+                let label = format!(
+                    "{}{country} ({} clubs)",
+                    championship.name, championship.clubs
+                );
+                ui.checkbox(selected, label);
+            }
+        });
+    if header.header_response.clicked() {
+        state.championships_open = !state.championships_open;
+    }
+}
+
 fn game_card(ui: &mut Ui, state: &mut SetupState, actions: &mut Vec<Action>) {
     theme::card(ui, |ui| {
         if std::mem::take(&mut state.focus_game_folder) {
@@ -622,6 +735,40 @@ mod tests {
         assert_eq!(state.request(false).unwrap().parts, state.parts);
         state.parts.captains = false;
         assert_eq!(state.blockers(), [Blocker::NothingSelected]);
+        assert!(state.request(false).is_none());
+    }
+
+    #[test]
+    fn championships_default_to_all_and_a_subset_filters_the_request() {
+        let mut state = SetupState::new(None, None);
+        state.save = ready(SaveKind::FootballLife26);
+        state.game_path = Some("D:/Games/FL".into());
+        state.game = GameStatus::Usable {
+            archives: vec!["D:/Games/FL/download/data_extra.cpk".into()],
+        };
+        state.championships = vec![
+            Championship {
+                index: 0,
+                name: "Premier League".into(),
+                country: "ENG".into(),
+                clubs: 20,
+            },
+            Championship {
+                index: 1,
+                name: "Serie A".into(),
+                country: "ITA".into(),
+                clubs: 20,
+            },
+        ];
+        state.selected_championships = vec![true, true];
+        assert_eq!(state.request(false).unwrap().championships, None);
+
+        state.selected_championships = vec![false, true];
+        assert_eq!(state.request(false).unwrap().championships, Some(vec![1]));
+        assert!(state.ready());
+
+        state.selected_championships = vec![false, false];
+        assert_eq!(state.blockers(), [Blocker::NoChampionshipSelected]);
         assert!(state.request(false).is_none());
     }
 

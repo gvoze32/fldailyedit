@@ -35,12 +35,25 @@ pub struct UpdateRequest {
     pub dry_run: bool,
     /// Which parts of the save to update; [`UpdateParts::FULL`] by default.
     pub parts: UpdateParts,
+    /// Restrict the run to clubs in these championship (division) indices, as
+    /// listed by [`Championship`]. `None` updates every championship.
+    pub championships: Option<Vec<usize>>,
 }
 
 impl UpdateRequest {
     pub fn target_path(&self) -> &std::path::Path {
         self.output_path.as_deref().unwrap_or(&self.edit_path)
     }
+}
+
+/// One championship (league division) of the selected save.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct Championship {
+    /// Zero-based division index, used to select it in [`UpdateRequest`].
+    pub index: usize,
+    pub name: String,
+    pub country: String,
+    pub clubs: usize,
 }
 
 /// The parts of a save an update may change. Disabled parts are neither
