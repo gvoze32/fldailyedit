@@ -89,6 +89,9 @@ pub struct PlanInput<'a> {
     pub today: NaiveDate,
     /// Derive moves and releases from complete live squads.
     pub squad_moves: bool,
+    /// Players who must never be released from a live-squad snapshot (youth
+    /// team members whose absence from the senior squad is expected).
+    pub release_protected: &'a HashSet<u32>,
 }
 
 /// Counts for the run summary.
@@ -173,6 +176,7 @@ pub fn plan_transfers(input: &PlanInput<'_>) -> Plan {
         player_names: input.player_names,
         team_shirt_numbers: Some(&shirt_numbers),
         squad_moves: input.squad_moves,
+        release_protected: input.release_protected,
     });
     let MatchOutput { matched, report } = matched_out;
 

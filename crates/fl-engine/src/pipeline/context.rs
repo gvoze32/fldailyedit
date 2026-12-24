@@ -31,6 +31,9 @@ pub(crate) struct Context {
     pub(crate) rosters: RosterMap,
     pub(crate) club_ids: HashSet<u32>,
     pub(crate) player_names: HashMap<u32, String>,
+    /// Players the save itself marks as belonging to a youth team; senior
+    /// squad snapshots must not infer their release.
+    pub(crate) release_protected: HashSet<u32>,
     /// Integrity findings the input already has (compared structurally later).
     pub(crate) baseline_errors: HashSet<String>,
     pub(crate) threshold: f64,
@@ -207,6 +210,21 @@ pub(crate) fn load(
         ),
     );
 
+    // A senior squad snapshot cannot prove that a youth-team player left the
+    // club; only transfer events should move or release players this young.
+    let release_protected: HashSet<u32> = native
+        .player_bin
+        .as_ref()
+        .map(|loaded| {
+            loaded
+                .database
+                .iter()
+                .filter(|record| record.age <= 18)
+                .map(|record| record.player_id)
+                .collect()
+        })
+        .unwrap_or_default();
+
     // Native metadata can expose semantic issues already present in the
     // save. They are the baseline: a run is rejected only for new problems.
     let baseline_errors = baseline_keys(&prepared.edit.validate_integrity().errors);
@@ -218,6 +236,7 @@ pub(crate) fn load(
         rosters: database.rosters,
         club_ids,
         player_names: database.player_names,
+        release_protected,
         baseline_errors,
         threshold: request.threshold.unwrap_or(MATCH_THRESHOLD_PLAYER),
         warnings,

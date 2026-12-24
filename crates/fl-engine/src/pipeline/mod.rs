@@ -629,6 +629,7 @@ impl Run {
             allow_overflow_release: request.allow_overflow_release,
             today: services.clock.today(),
             squad_moves: request.parts.transfers,
+            release_protected: &context.release_protected,
         });
         if request.parts.transfers {
             let counts = plan.counts;

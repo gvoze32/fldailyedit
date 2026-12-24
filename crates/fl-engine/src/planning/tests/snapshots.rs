@@ -1,6 +1,6 @@
 //! Scenarios for moves and releases derived from complete live squads.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use fl_sources::model::{SquadMember, Transfer, TransferType};
 
@@ -438,6 +438,39 @@ fn snapshot_short_name_prefers_local_long_identity_over_catalog_name() {
     assert_eq!(found.confidence, 100.0);
 }
 
+#[test]
+fn snapshot_nickname_matches_by_shirt_age_and_position_before_release() {
+    let player_id = 3017;
+    let matcher = matcher_with_attrs(
+        &[("Pedro Gonçalves", player_id)],
+        HashMap::from([(player_id, attrs("LWF", 28))]),
+        &[],
+    );
+    let team_player_map: RosterMap = HashMap::from([(10, vec![player_id])]);
+    let shirt_numbers: ShirtNumbers = HashMap::from([(10, HashMap::from([(player_id, 28)]))]);
+    let candidate = SquadMember {
+        position: "LW".to_owned(),
+        age: 28,
+        shirt_number: Some(28),
+        ..member("Pote", Some(875133))
+    };
+
+    let found = match_snapshot_member(
+        &matcher,
+        &candidate,
+        10,
+        &team_player_map,
+        80.0,
+        Some(&shirt_numbers),
+        &all_roster_ids(&team_player_map),
+    );
+
+    assert_eq!(
+        (found.id, found.name.as_str(), found.confidence),
+        (Some(player_id), "Pedro Gonçalves", 95.0)
+    );
+}
+
 // py: test_snapshot_global_fuzzy_rejects_unsafe_near_name
 #[test]
 fn snapshot_global_fuzzy_rejects_unsafe_near_name() {
@@ -545,6 +578,31 @@ fn complete_squad_snapshot_releases_stale_current_roster_player() {
         &HashMap::new(),
     );
     assert_eq!(actions(&output), vec![("release", Some(10))]);
+}
+
+#[test]
+fn snapshot_does_not_release_player_protected_as_youth() {
+    let current_ids = roster(3001..3018);
+    let matcher = matcher_owned(
+        &named("Player", current_ids.iter().copied()),
+        HashMap::new(),
+        &[("Example FC", 10)],
+    );
+    let members = squad(
+        "Player",
+        current_ids[..current_ids.len() - 1].iter().copied(),
+        |index| 5000 + index as i64,
+    );
+
+    let club_identity = identity(&[(42, 10)], Some(&matcher));
+    let mut run = MatchRun::new(&matcher, vec![(10, current_ids.clone())], &[10]);
+    run.identity = Some(&club_identity);
+    run.snapshots = vec![snapshot("Example FC", 42, members)];
+    run.player_names = labels("Player", current_ids.iter().copied());
+    run.release_protected = HashSet::from([3017]);
+    let matched = run.run().matched;
+
+    assert!(matched.is_empty(), "unexpected releases: {matched:?}");
 }
 
 // py: test_snapshot_exact_name_survives_position_label_mismatch
