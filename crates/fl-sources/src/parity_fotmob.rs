@@ -168,7 +168,8 @@ async fn clubs_match_expected() {
     let auto = scraper
         .fetch_clubs(&clubs, &ClubsRequest::default(), now, None)
         .await
-        .unwrap();
+        .unwrap()
+        .result;
     assert_same("clubs_auto", &result_json(&auto), &expected("clubs_auto"));
     assert_eq!(
         auto.squad_snapshots.len(),
@@ -180,7 +181,8 @@ async fn clubs_match_expected() {
     let cached = scraper
         .fetch_clubs(&clubs, &ClubsRequest::default(), now, None)
         .await
-        .unwrap();
+        .unwrap()
+        .result;
     assert_same(
         "clubs_cached",
         &result_json(&cached),
@@ -195,7 +197,8 @@ async fn clubs_match_expected() {
     let since = scraper
         .fetch_clubs(&clubs, &recent, now, None)
         .await
-        .unwrap();
+        .unwrap()
+        .result;
     assert_same(
         "clubs_since",
         &result_json(&since),

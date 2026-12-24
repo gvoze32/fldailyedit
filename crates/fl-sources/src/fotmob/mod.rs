@@ -1,11 +1,12 @@
 //! FotMob: the live transfer feed, per-club team payloads (transfers, squads,
 //! shirt numbers, captains, last lineup, formation) and their parsers.
 //!
-//! Failure policy: any failed *fetch* of the feed or of
-//! a requested club aborts the scrape with [`FotmobError::Incomplete`] — a
-//! partial snapshot must never be applied. A payload that *parses* oddly never
-//! aborts anything: the affected fields are simply missing (one shifted
-//! payload never kills every club's gather).
+//! Failure policy: a failed *fetch* of the feed still aborts the scrape with
+//! [`FotmobError::Incomplete`] — a partial feed snapshot must never be applied.
+//! A club whose payload cannot be fetched is skipped with a warning and the
+//! other clubs continue. A payload that *parses* oddly never aborts anything:
+//! the affected fields are simply missing (one shifted payload never kills
+//! every club's gather).
 
 pub(crate) mod cache;
 pub(crate) mod parse;
@@ -19,7 +20,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration as StdDuration;
 
 use chrono::{DateTime, Duration, Utc};
-use futures_util::future::try_join_all;
+use futures_util::future::join_all;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use tokio::sync::Semaphore;
@@ -151,6 +152,14 @@ pub struct FotmobScraper {
 enum ObjectFetch {
     NotModified,
     Object(Value, Response),
+}
+
+/// Outcome of fetching the requested clubs, including warnings for clubs that
+/// were skipped because their payload could not be fetched.
+#[derive(Debug, Default)]
+pub struct ClubsScrape {
+    pub result: ScrapeResult,
+    pub warnings: Vec<String>,
 }
 
 struct ClubResult {
@@ -404,16 +413,7 @@ impl FotmobScraper {
         let used_network = cached.is_none();
         let data = match cached {
             Some(data) => data,
-            None => {
-                self.fetch_team(team_id, run.cache, run.now)
-                    .await
-                    .map_err(|error| match error {
-                        FotmobError::Incomplete(message) => FotmobError::Incomplete(format!(
-                            "Club scrape incomplete at FotMob team {team_id}: {message}"
-                        )),
-                        other => other,
-                    })?
-            }
+            None => self.fetch_team(team_id, run.cache, run.now).await?,
         };
 
         let team_name = payload_team_name(&data, &team_id.to_string());
@@ -459,15 +459,16 @@ impl FotmobScraper {
     }
 
     /// Fetch cached team payloads for FotMob club ids and extract dated
-    /// transfers, squads, shirt numbers and captains. Any failed club aborts
-    /// the whole scrape. Only complete squads become snapshots.
+    /// transfers, squads, shirt numbers and captains. A club that fails to
+    /// fetch is skipped with a warning; only cancellation aborts the scrape.
+    /// Only complete squads become snapshots.
     pub async fn fetch_clubs(
         &self,
         club_ids: &[i64],
         request: &ClubsRequest,
         now: DateTime<Utc>,
         progress: Option<ProgressFn<'_>>,
-    ) -> Result<ScrapeResult, FotmobError> {
+    ) -> Result<ClubsScrape, FotmobError> {
         let mut seen = HashSet::new();
         let targets: Vec<i64> = club_ids
             .iter()
@@ -492,29 +493,51 @@ impl FotmobScraper {
             progress,
             skip_match_formations: request.skip_match_formations,
         };
-        let results = try_join_all(
-            targets
-                .iter()
-                .map(|team_id| self.fetch_club(&run, *team_id)),
-        )
+        let results = join_all(targets.iter().map(|&team_id| {
+            let run = &run;
+            async move {
+                let outcome = self.fetch_club(run, team_id).await;
+                if let Err(error) = &outcome
+                    && !matches!(error, FotmobError::Cancelled)
+                    && let Some(progress) = run.progress
+                {
+                    let done = run.done.fetch_add(1, Ordering::Relaxed) + 1;
+                    progress(
+                        &format!("FotMob squads — {team_id} (skipped)"),
+                        done,
+                        run.total,
+                    );
+                }
+                (team_id, outcome)
+            }
+        }))
         .await;
         cache.save();
-        let results = results?;
 
-        let mut out = ScrapeResult::default();
+        let mut out = ClubsScrape::default();
         let (mut transfers, mut pending, mut roster) = (Vec::new(), Vec::new(), Vec::new());
-        for club in results {
+        for (team_id, outcome) in results {
+            let club = match outcome {
+                Ok(club) => club,
+                Err(FotmobError::Cancelled) => return Err(FotmobError::Cancelled),
+                Err(FotmobError::Incomplete(message)) => {
+                    let warning = format!("Skipping FotMob club {team_id}: {message}");
+                    tracing::warn!("{warning}");
+                    out.warnings.push(warning);
+                    continue;
+                }
+            };
             transfers.extend(club.transfers);
             pending.extend(club.pending);
             roster.extend(club.roster_updates);
             if club.snapshot.complete {
-                out.squad_snapshots.push(club.snapshot);
+                out.result.squad_snapshots.push(club.snapshot);
             }
-            out.captain_updates.extend(club.captains);
+            out.result.captain_updates.extend(club.captains);
         }
-        out.transfers = merge_transfers(transfers);
-        out.roster_updates = merge_transfers(roster);
-        out.pending_transfers = merge_transfers(pending);
+        out.result.transfers = merge_transfers(transfers);
+        out.result.roster_updates = merge_transfers(roster);
+        out.result.pending_transfers = merge_transfers(pending);
         Ok(out)
     }
 }

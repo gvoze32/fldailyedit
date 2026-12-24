@@ -635,7 +635,8 @@ async fn clubs_collect_transfers_squads_and_captains_in_request_order() {
     let result = scraper
         .fetch_clubs(&[3, 1, 3, 2, 0, -5], &ClubsRequest::default(), now(), None)
         .await
-        .unwrap();
+        .unwrap()
+        .result;
     assert_eq!(
         names(&result.transfers),
         ["Signing 3", "Signing 1", "Signing 2"]
@@ -665,21 +666,32 @@ async fn clubs_require_valid_ids() {
 }
 
 #[tokio::test]
-async fn one_failed_club_aborts_the_scrape() {
+async fn one_failed_club_is_skipped_with_a_warning() {
     let script = Script::new(vec![
         (team_url(1), vec![ok(&club_payload(1))]),
         (team_url(2), vec![status(404)]),
     ]);
     let scraper = scraper_over(script, FotmobOptions::default());
-    let error = scraper
+    let outcome = scraper
         .fetch_clubs(&[1, 2], &ClubsRequest::default(), now(), None)
         .await
-        .unwrap_err();
+        .unwrap();
+    assert_eq!(names(&outcome.result.transfers), ["Signing 1"]);
+    assert_eq!(
+        outcome
+            .result
+            .squad_snapshots
+            .iter()
+            .map(|s| s.team_id_fotmob)
+            .collect::<Vec<_>>(),
+        [1]
+    );
+    assert_eq!(outcome.warnings.len(), 1);
     assert!(
-        error
-            .to_string()
-            .contains("Club scrape incomplete at FotMob team 2"),
-        "{error}"
+        outcome.warnings[0].contains("Skipping FotMob club 2")
+            && outcome.warnings[0].contains("HTTP 404"),
+        "{}",
+        outcome.warnings[0]
     );
 }
 
@@ -698,7 +710,8 @@ async fn malformed_club_payload_does_not_abort_other_clubs() {
     let result = scraper
         .fetch_clubs(&[1, 2], &ClubsRequest::default(), now(), None)
         .await
-        .unwrap();
+        .unwrap()
+        .result;
     assert_eq!(names(&result.transfers), ["Signing 1", "Ok"]);
     assert_eq!(
         result.squad_snapshots.len(),
@@ -726,14 +739,16 @@ async fn fresh_cache_needs_no_network_and_stale_cache_revalidates() {
     let first = scraper
         .fetch_clubs(&[7], &ClubsRequest::default(), now(), None)
         .await
-        .unwrap();
+        .unwrap()
+        .result;
     assert_eq!(script.total(), 1);
 
     let soon = now() + chrono::Duration::hours(5);
     let cached = scraper
         .fetch_clubs(&[7], &ClubsRequest::default(), soon, None)
         .await
-        .unwrap();
+        .unwrap()
+        .result;
     assert_eq!(script.total(), 1, "served from the fresh cache");
     assert_eq!(cached, first);
 
@@ -741,7 +756,8 @@ async fn fresh_cache_needs_no_network_and_stale_cache_revalidates() {
     let revalidated = scraper
         .fetch_clubs(&[7], &ClubsRequest::default(), later, None)
         .await
-        .unwrap();
+        .unwrap()
+        .result;
     assert_eq!(script.total(), 2);
     assert_eq!(revalidated, first, "304 reuses the cached payload");
     let conditional = script.requests.lock().unwrap()[1].clone();
@@ -786,11 +802,18 @@ async fn stale_cache_is_never_used_after_retry_exhaustion() {
         .await
         .unwrap();
     let later = now() + chrono::Duration::hours(7);
-    let error = scraper
+    let outcome = scraper
         .fetch_clubs(&[7], &ClubsRequest::default(), later, None)
         .await
-        .unwrap_err();
-    assert!(error.to_string().contains("HTTP 503"), "{error}");
+        .unwrap();
+    assert!(outcome.result.is_empty(), "stale payload must not be used");
+    assert_eq!(outcome.warnings.len(), 1);
+    assert!(
+        outcome.warnings[0].contains("Skipping FotMob club 7")
+            && outcome.warnings[0].contains("HTTP 503"),
+        "{}",
+        outcome.warnings[0]
+    );
 }
 
 #[tokio::test]
@@ -872,7 +895,8 @@ async fn club_fetching_bounds_concurrency() {
     let result = scraper
         .fetch_clubs(&ids, &ClubsRequest::default(), now(), None)
         .await
-        .unwrap();
+        .unwrap()
+        .result;
     assert_eq!(gauge.peak.load(Ordering::SeqCst), 2);
     let order: Vec<i64> = result
         .squad_snapshots

@@ -3,7 +3,8 @@
 //! Order: FotMob club pages (squads, transfers, captains) → global FotMob feed
 //! → supplemental sources (Wikipedia, Sortitoutsi, Transfermarkt, BeSoccer,
 //! Sofascore, Soccerway) → reconciliation → tactical profiles. A failed
-//! FotMob fetch aborts the run; supplemental sources are best-effort.
+//! FotMob feed fetch aborts the run; a failed club is skipped with a warning,
+//! and supplemental sources are best-effort.
 //! Cancellation is observed inside every request and backoff wait (through the
 //! HTTP client's token) and between providers.
 //!
@@ -235,10 +236,12 @@ pub async fn scrape(
         emit.counted(message, index, total);
     };
     let progress: ProgressFn<'_> = &progress;
-    let club_batch = fotmob
+    let club_scrape = fotmob
         .fetch_clubs(club_ids, &clubs_request, plan.now, Some(progress))
         .await
         .map_err(fotmob_failure)?;
+    warnings.extend(club_scrape.warnings);
+    let club_batch = club_scrape.result;
     emit.say(format!(
         "FotMob squads: {} squads, {} captain markers",
         club_batch.squad_snapshots.len(),
