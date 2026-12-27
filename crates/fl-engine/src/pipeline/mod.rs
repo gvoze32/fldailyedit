@@ -12,6 +12,7 @@ mod clubs;
 pub(crate) mod commit;
 pub(crate) mod context;
 mod leagues;
+mod lineups;
 pub(crate) mod prepare;
 mod records;
 pub(crate) mod verify;
@@ -29,6 +30,7 @@ use self::apply::{Applied, ApplyInput};
 use self::clubs::{LivePages, SaveFacts};
 use self::commit::{Account, Committed};
 use self::context::Context;
+use self::lineups::Lineups;
 use self::prepare::{Prepared, fail};
 use crate::api::{
     CancelToken, ChangeCounts, Environment, ErrorCode, Outcome, Progress, SkippedTransfer, Stage,
@@ -41,7 +43,7 @@ use crate::paths::StatePaths;
 use crate::planning::{
     self, HistoryEntry, Plan, PlanInput, SkippedTransfer as PlannedSkip, sort_events,
 };
-use crate::report::{self, ClubChanges, SkippedRow, read_skipped, sort_skipped};
+use crate::report::{self, ClubChanges, FormationChange, SkippedRow, read_skipped, sort_skipped};
 use crate::scrape::{Emit, SaveClub, ScrapePlan, Scraped, needs_club_pages, scrape};
 use crate::services::Services;
 
@@ -207,6 +209,7 @@ impl Run {
         // opens once its first registrations landed, a free agent's identity
         // follows his native metadata), so one pass over a save leaves work
         // that the next run would do. Settling here makes a rerun a no-op.
+        let lineups_before = Lineups::of(&self.prepared.edit);
         let mut applied = Applied::default();
         let mut round_history: Vec<HistoryEntry> = Vec::new();
         let mut round = 0;
@@ -304,7 +307,7 @@ impl Run {
 
         // Promotion and relegation: the save's league structure, independent of
         // the transfer rounds above. Trouble reaching FotMob only warns.
-        let mut changes = ClubChanges::default();
+        let mut changes = self.club_changes(&lineups_before, &applied);
         if request.parts.leagues {
             let known: Vec<TeamLeague> = scraped
                 .club_pages
@@ -394,6 +397,35 @@ impl Run {
             skipped: public_skipped(&skipped),
             warnings,
         })
+    }
+
+    /// Whose formation and starting XI the rounds changed.
+    fn club_changes(&self, lineups_before: &Lineups, applied: &Applied) -> ClubChanges {
+        let context = &self.context;
+        let club_name = |club: u32| {
+            let name = context.matcher.team_name(club);
+            name.map_or_else(|| format!("Team {club}"), str::to_owned)
+        };
+        let player_name = |player: u32| {
+            let name = context.player_names.get(&player);
+            name.cloned().unwrap_or_else(|| format!("Player {player}"))
+        };
+        let formations = applied.formations.iter();
+        let formations = formations.map(|(&club, formation)| FormationChange {
+            club: club_name(club),
+            formation: formation.clone(),
+        });
+        let mut formations: Vec<FormationChange> = formations.collect();
+        formations.sort_by(|a, b| a.club.cmp(&b.club));
+        ClubChanges {
+            lineups: Lineups::of(&self.prepared.edit).changes_since(
+                lineups_before,
+                club_name,
+                player_name,
+            ),
+            formations,
+            leagues: Vec::new(),
+        }
     }
 
     /// Put the validated input bytes back (nothing was ever written to disk).

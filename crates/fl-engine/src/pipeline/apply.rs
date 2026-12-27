@@ -4,7 +4,7 @@
 //! one batch) → game-plan repair (XI and bench by native rating) → captains.
 //! Nothing touches disk here.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use fl_save::edit_file::EditFile;
 use fl_save::layout::{MIN_CLUB_ROSTER_SIZE, TacticalField};
@@ -61,6 +61,8 @@ pub(crate) struct Applied {
     pub(crate) counts: ChangeCounts,
     /// Applied-change records, transfers first, then captains.
     pub(crate) entries: Vec<LogRecord>,
+    /// Clubs that got another formation, and which.
+    pub(crate) formations: BTreeMap<u32, String>,
     /// Events the save refused at apply time.
     pub(crate) refused: Vec<SkippedTransfer>,
     pub(crate) gameplan_changed: bool,
@@ -81,6 +83,7 @@ impl Applied {
         total.unchanged = latest.unchanged;
         total.safety_skipped = latest.safety_skipped;
         self.entries.extend(round.entries);
+        self.formations.extend(round.formations);
         self.refused = round.refused;
         self.gameplan_changed |= round.gameplan_changed;
     }
@@ -145,6 +148,7 @@ pub(crate) fn apply(
             Ok(changed) if changed > 0 => {
                 counts.formations += 1;
                 changed_teams.insert(*team_id);
+                applied.formations.insert(*team_id, formation.clone());
             }
             Ok(_) => {}
             Err(error) => applied.warnings.push(format!(
@@ -799,11 +803,19 @@ mod tests {
             counts: counts(transfers, unchanged, safety_skipped),
             ..Applied::default()
         };
+        let formation = |club, formation: &str| BTreeMap::from([(club, formation.to_owned())]);
         let mut total = Applied::default();
-        total.absorb(round(5, 100, 7));
-        total.absorb(round(3, 108, 4));
+        total.absorb(Applied {
+            formations: formation(7, "4-4-2"),
+            ..round(5, 100, 7)
+        });
+        total.absorb(Applied {
+            formations: formation(8, "4-3-3"),
+            ..round(3, 108, 4)
+        });
         total.absorb(round(0, 111, 4));
         assert_eq!(total.counts, counts(8, 111, 4));
+        assert_eq!(total.formations.len(), 2);
         assert!(total.is_effective());
         assert!(!round(0, 1, 0).is_effective());
     }

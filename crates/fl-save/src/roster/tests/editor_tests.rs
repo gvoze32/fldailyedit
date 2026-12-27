@@ -353,6 +353,21 @@ fn captain_role_reads_and_writes_active_roster_slot() {
     assert_eq!(file.team_captain_player(101), Some(1003));
 }
 
+#[test]
+fn the_starting_eleven_is_whom_the_lineup_names_first() {
+    let mut file = full_club_101();
+    set_lineup(&mut file, 101, &lineup_with_first(22));
+    let mut expected = vec![1022];
+    expected.extend(1000..1010);
+    assert_eq!(file.team_starters(101), Some(expected));
+    assert_eq!(file.team_starters(9999), None);
+
+    // Fewer than eleven, one of them where nobody is.
+    let mut file = open(&Mock::club(101, vec![1001, 1002, 1003], vec![1, 2, 3]));
+    set_lineup(&mut file, 101, &[2, 39, 0, 1]);
+    assert_eq!(file.team_starters(101), Some(vec![1003, 1001]));
+}
+
 // test_tactical_settings_only_change_supported_main_preset
 #[test]
 fn tactical_settings_only_change_supported_main_preset() {

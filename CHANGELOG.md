@@ -11,6 +11,8 @@ pages that everybody can open. Thanks to @3v1n0, who reported it and found the c
 - PES 2021 without patches: the app finds the game's files in the `Data` folder and in the data packs. It also knows the
   clubs that the game has under an invented name, such as "CHELSEA B" or "LOMBARDIA NA". This hasn't been tried on a real
   unpatched game yet: look at "Preview changes" first, and tell us on GitHub when something is wrong.
+- The full report lists the players who came into the starting eleven of each club and those who left it, and the clubs
+  with a new formation. The idea and the first version are from @3v1n0 (#12).
 - An update right after "Preview changes" uses what the preview has read. Before, it read everything again.
 
 ### Changed

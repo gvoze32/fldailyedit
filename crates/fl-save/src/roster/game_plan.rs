@@ -158,6 +158,17 @@ impl EditFile {
             .filter(|&id| id != 0)
     }
 
+    /// The players of the starting XI, by role.
+    pub fn team_starters(&self, team_id: u32) -> Option<Vec<u32>> {
+        let plan = self.read_game_plan(team_id)?;
+        let roster = self.roster(team_id)?;
+        let count = FIRST_TEAM_SLOT_COUNT.min(roster.roster_size());
+        let player = |&slot: &u8| roster.player_ids.get(usize::from(slot)).copied();
+        let starters = plan.lineup();
+        let starters = starters[..count].iter().filter_map(player);
+        Some(starters.filter(|&player| player != 0).collect())
+    }
+
     /// Make `player_id` the captain (by its single roster slot).
     pub fn set_team_captain(&mut self, team_id: u32, player_id: u32) -> Result<(), RosterError> {
         let Some(mut plan) = self.read_game_plan(team_id) else {

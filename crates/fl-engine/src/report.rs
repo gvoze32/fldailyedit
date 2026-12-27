@@ -90,23 +90,53 @@ pub struct LeagueMove {
     pub dry_run: bool,
 }
 
+/// A club got another formation. Shown in the reports only, as formations and
+/// lineups are not logged either.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FormationChange {
+    pub club: String,
+    pub formation: String,
+}
+
+/// A club has another starting XI.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LineupChange {
+    pub club: String,
+    /// Who came into it.
+    pub incoming: Vec<String>,
+    /// Who is not in it any more.
+    pub outgoing: Vec<String>,
+}
+
 /// What a run changed besides the records of the transfer log.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ClubChanges {
+    pub lineups: Vec<LineupChange>,
+    pub formations: Vec<FormationChange>,
     pub leagues: Vec<LeagueMove>,
 }
 
 impl ClubChanges {
     fn is_empty(&self) -> bool {
-        self.leagues.is_empty()
+        self.lineups.is_empty() && self.formations.is_empty() && self.leagues.is_empty()
     }
 
     fn markdown(&self) -> Vec<String> {
-        league_markdown(&self.leagues)
+        [
+            lineup_markdown(&self.lineups),
+            formation_markdown(&self.formations),
+            league_markdown(&self.leagues),
+        ]
+        .concat()
     }
 
     fn html(&self) -> String {
-        league_html(&self.leagues)
+        [
+            lineup_html(&self.lineups),
+            formation_html(&self.formations),
+            league_html(&self.leagues),
+        ]
+        .concat()
     }
 }
 
@@ -201,8 +231,8 @@ pub fn write_reports_noted(
 
 /// The empty-state sentence of a report with nothing to list.
 const NO_CHANGES_TEXT: &str = "No save changes were needed in this run.";
-/// What a partial run says instead: formations, tactics and lineups are
-/// never itemised, so "no save changes" would be wrong.
+/// What a partial run says instead: tactics are never itemised, so "no save
+/// changes" would be wrong.
 const NOTHING_LISTED_TEXT: &str = "Nothing to list for the parts that were updated.";
 
 /// The note goes right under the "Generated" line.
@@ -475,6 +505,49 @@ fn league_markdown(moves: &[LeagueMove]) -> Vec<String> {
             cell(&entry.club),
             cell(&entry.from),
             cell(&entry.to),
+        ));
+    }
+    md.push(String::new());
+    md
+}
+
+fn formation_markdown(changes: &[FormationChange]) -> Vec<String> {
+    if changes.is_empty() {
+        return Vec::new();
+    }
+    let mut md = vec![
+        format!("### Formation changes ({})", changes.len()),
+        String::new(),
+        "| Club | New formation |".to_owned(),
+        "|---|:---:|".to_owned(),
+    ];
+    for entry in changes {
+        md.push(format!(
+            "| **{}** | `{}` |",
+            cell(&entry.club),
+            cell(&entry.formation),
+        ));
+    }
+    md.push(String::new());
+    md
+}
+
+fn lineup_markdown(changes: &[LineupChange]) -> Vec<String> {
+    if changes.is_empty() {
+        return Vec::new();
+    }
+    let mut md = vec![
+        format!("### Starting XI changes ({})", changes.len()),
+        String::new(),
+        "| Club | In | Out |".to_owned(),
+        "|---|---|---|".to_owned(),
+    ];
+    for entry in changes {
+        md.push(format!(
+            "| **{}** | {} | {} |",
+            cell(&entry.club),
+            cell(&entry.incoming.join(", ")),
+            cell(&entry.outgoing.join(", ")),
         ));
     }
     md.push(String::new());
@@ -800,6 +873,57 @@ fn league_html(moves: &[LeagueMove]) -> String {
     )
 }
 
+fn formation_html(changes: &[FormationChange]) -> String {
+    if changes.is_empty() {
+        return String::new();
+    }
+    let rows: String = changes
+        .iter()
+        .map(|entry| {
+            format!(
+                "<tr><td><strong>{}</strong></td><td><code>{}</code></td></tr>",
+                value(&entry.club, "Unknown"),
+                value(&entry.formation, "-"),
+            )
+        })
+        .collect();
+    html_section(
+        "report-section formation-section",
+        "Formation changes",
+        "Clubs that line up in another shape, as in their latest match.",
+        changes.len(),
+        "Formation change details",
+        "<th>Club</th><th>New formation</th>",
+        &rows,
+    )
+}
+
+fn lineup_html(changes: &[LineupChange]) -> String {
+    if changes.is_empty() {
+        return String::new();
+    }
+    let rows: String = changes
+        .iter()
+        .map(|entry| {
+            format!(
+                "<tr><td><strong>{}</strong></td><td>{}</td><td>{}</td></tr>",
+                value(&entry.club, "Unknown"),
+                value(&entry.incoming.join(", "), "-"),
+                value(&entry.outgoing.join(", "), "-"),
+            )
+        })
+        .collect();
+    html_section(
+        "report-section lineup-section",
+        "Starting XI changes",
+        "The best players of the current squad by the game&#x27;s own ratings, not the last lineup.",
+        changes.len(),
+        "Starting XI change details",
+        "<th>Club</th><th>In</th><th>Out</th>",
+        &rows,
+    )
+}
+
 fn skipped_html(skipped: &[SkippedRow]) -> String {
     if skipped.is_empty() {
         return String::new();
@@ -1090,6 +1214,20 @@ mod tests {
         }
     }
 
+    /// The cells of a section's table, row by row.
+    fn rows_of<const N: usize>(md: &str, title: &str) -> impl Iterator<Item = [String; N]> {
+        let heading = format!("### {title} (");
+        let section = md
+            .lines()
+            .skip_while(move |line| !line.starts_with(&heading));
+        let lines = section.skip(1).take_while(|line| !line.starts_with("### "));
+        let rows = lines.filter_map(|line| line.strip_prefix("| **")?.strip_suffix(" |"));
+        rows.map(|row| {
+            let cells = row.split(" | ").map(|cell| cell.replace(['*', '`'], ""));
+            cells.collect::<Vec<_>>().try_into().unwrap()
+        })
+    }
+
     fn frozen(meta: &Path) -> DateTime<Utc> {
         let meta: Value = serde_json::from_str(&fs::read_to_string(meta).unwrap()).unwrap();
         DateTime::parse_from_rfc3339(meta["now_utc"].as_str().unwrap())
@@ -1132,17 +1270,31 @@ mod tests {
             "{}: skipped jsonl",
             dir.display()
         );
+        // The log says nothing about line-ups and formations.
+        let changes = ClubChanges {
+            lineups: rows_of(&md, "Starting XI changes")
+                .map(|[club, incoming, outgoing]| LineupChange {
+                    club,
+                    incoming: vec![incoming],
+                    outgoing: vec![outgoing],
+                })
+                .collect(),
+            formations: rows_of(&md, "Formation changes")
+                .map(|[club, formation]| FormationChange { club, formation })
+                .collect(),
+            leagues: Vec::new(),
+        };
         // Reports render the in-memory (unrounded) confidence while the log
         // stores it rounded to one decimal; a log value like 81.5 (from 81.45)
         // therefore prints "81%" in the report but "82%" from the log.
         assert_same(
-            &render_markdown(&entries, &skipped, generated),
+            &render_markdown_with_changes(&entries, &skipped, &changes, generated),
             &md,
             "markdown",
             true,
         );
         assert_same(
-            &render_html(&entries, &skipped, generated),
+            &render_html_with_changes(&entries, &skipped, &changes, generated),
             &html,
             "html",
             true,
@@ -1343,7 +1495,10 @@ mod tests {
                 dry_run: true,
             },
         ];
-        let changes = ClubChanges { leagues };
+        let changes = ClubChanges {
+            leagues,
+            ..ClubChanges::default()
+        };
 
         let markdown = render_markdown_with_changes(&[], &[], &changes, generated);
         assert!(markdown.contains("### League changes (2)"), "{markdown}");
@@ -1368,6 +1523,70 @@ mod tests {
             "club names are escaped"
         );
         assert!(!html.contains("Everything already current"), "{html}");
+    }
+
+    #[test]
+    fn formations_and_lineups_get_sections_of_their_own() {
+        let generated = Utc.with_ymd_and_hms(2026, 10, 24, 22, 25, 55).unwrap();
+        let formations = vec![FormationChange {
+            club: "Burnley <FC>".into(),
+            formation: "4-2-3-1".into(),
+        }];
+        let lineups = vec![LineupChange {
+            club: "Como".into(),
+            incoming: vec!["Nico Paz".into(), "Maxence Caqueret".into()],
+            outgoing: Vec::new(),
+        }];
+        let both = ClubChanges {
+            formations: formations.clone(),
+            lineups: lineups.clone(),
+            ..ClubChanges::default()
+        };
+        // With and without records of the log.
+        let entry: LogRecord = serde_json::from_value(serde_json::json!({
+            "player_name": "Hugo", "to_team": "Como", "transfer_type": "captain_update"
+        }))
+        .unwrap();
+        for entries in [&[][..], &[entry]] {
+            let markdown = render_markdown_with_changes(entries, &[], &both, generated);
+            for line in [
+                "### Starting XI changes (1)",
+                "| **Como** | Nico Paz, Maxence Caqueret | - |",
+                "### Formation changes (1)",
+                "| **Burnley <FC>** | `4-2-3-1` |",
+            ] {
+                let times = markdown.lines().filter(|&other| other == line).count();
+                assert_eq!(times, 1, "{line} in {markdown}");
+            }
+            assert!(!markdown.contains("No save changes"), "{markdown}");
+            let html = render_html_with_changes(entries, &[], &both, generated);
+            for row in [
+                "<strong>Como</strong></td><td>Nico Paz, Maxence Caqueret</td><td>-</td>",
+                "<strong>Burnley &lt;FC&gt;</strong></td><td><code>4-2-3-1</code></td>",
+            ] {
+                assert_eq!(html.matches(row).count(), 1, "{row} in {html}");
+            }
+            assert!(!html.contains("Everything already current"), "{html}");
+        }
+
+        // Neither shows up without the other.
+        let only = |formations, lineups| ClubChanges {
+            formations,
+            lineups,
+            ..ClubChanges::default()
+        };
+        for (changes, shown, missing) in [
+            (only(formations, vec![]), "Formation changes", "Starting XI"),
+            (only(vec![], lineups), "Starting XI", "Formation changes"),
+        ] {
+            let markdown = render_markdown_with_changes(&[], &[], &changes, generated);
+            let html = render_html_with_changes(&[], &[], &changes, generated);
+            for report in [markdown, html] {
+                assert!(report.contains(shown), "{report}");
+                assert!(!report.contains(missing), "{report}");
+                assert!(!report.contains("No save changes"), "{report}");
+            }
+        }
     }
 
     #[test]
