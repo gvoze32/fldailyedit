@@ -16,7 +16,8 @@ use sha2::{Digest, Sha256};
 use crate::dates::{format_utc_iso, parse_strict_iso_datetime};
 use crate::http::Response;
 
-const CACHE_VERSION: i64 = 2;
+/// 3: payloads come from club pages and hold only what the parsers read.
+const CACHE_VERSION: i64 = 3;
 
 /// Team payloads fetched more recently than this are reused without a
 /// request (shorter than the daily cadence, so every daily run revalidates).
@@ -98,7 +99,7 @@ impl TeamPayloadCache {
         let (header, body) = (&raw[..split], &raw[split + 1..]);
         let meta: Value = serde_json::from_slice(header).unwrap_or(Value::Null);
         if meta.get("version").and_then(Value::as_i64) != Some(CACHE_VERSION) {
-            tracing::warn!("Ignoring incompatible FotMob cache entry for team {team_id}");
+            tracing::debug!("Replacing the FotMob cache entry of another version ({team_id})");
             return None;
         }
         let expected = meta
@@ -165,6 +166,15 @@ impl TeamPayloadCache {
             let fetched_at = parse_strict_iso_datetime(&entry.fetched_at)?;
             let age = now - fetched_at;
             (age >= Duration::zero() && age < self.ttl).then(|| Arc::clone(&entry.payload))
+        })
+    }
+
+    /// Whether the club's data was read less than `age` ago.
+    pub(crate) fn fetched_within(&self, team_id: i64, age: Duration, now: DateTime<Utc>) -> bool {
+        self.with_entry(team_id, |entry, _| {
+            entry
+                .and_then(|entry| parse_strict_iso_datetime(&entry.fetched_at))
+                .is_some_and(|fetched_at| now - fetched_at < age)
         })
     }
 

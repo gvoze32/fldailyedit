@@ -259,7 +259,7 @@ fn logged_events(workdir: &Workdir) -> Vec<(u64, u64, u64, String)> {
 ///
 /// A run settles its own changes before it writes, so what a rerun can still
 /// find is evidence the first run could not see: a later run scrapes a
-/// narrower event window (it starts a week before the previous run), so
+/// narrower event window (it starts 30 days before the previous run), so
 /// events that protected a signing from the live-squad diff are gone. That is
 /// why the full scenario gets one extra rerun (`testdata/DEVIATIONS.md`,
 /// "Idempotency").

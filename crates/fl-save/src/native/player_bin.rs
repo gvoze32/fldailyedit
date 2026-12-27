@@ -14,10 +14,18 @@ const CONTRACT_UNTIL_OFFSET: usize = 0x0C;
 const LOAN_UNTIL_OFFSET: usize = 0x10;
 const MARKET_VALUE_OFFSET: usize = 0x14;
 const CAPS_OFFSET: usize = 0x17;
+/// Height above 100 cm, in the lowest 7 bits.
+const HEIGHT_OFFSET: usize = 0x1B;
+/// Country id: the 9 bits above the lowest one of this word.
+const NATIONALITY_OFFSET: usize = 0x1D;
 const AGE_OFFSET: usize = 0x33;
 const POSITION_OFFSET: usize = 0x36;
-const NAME_OFFSET: usize = 0x44;
+/// The name in Japanese script in PES 2021's own database. Football Life has
+/// the Latin one here too.
+const JAPANESE_NAME_OFFSET: usize = 0x44;
 const PRINT_NAME_OFFSET: usize = 0x81;
+/// The name in Latin script, as every edition but the Japanese shows it.
+const NAME_OFFSET: usize = 0xFB;
 const NAME_SIZE: usize = 61;
 /// Contract / loan expiry are 27-bit values packed into a u32.
 const DATE_MASK: u32 = 0x7FF_FFFF;
@@ -29,6 +37,10 @@ pub struct PlayerBinRecord {
     pub print_name: String,
     /// Age in years (stored as `age - 15` in 6 bits).
     pub age: u32,
+    /// Height in centimetres.
+    pub height: u32,
+    /// The game's id of the player's country, the ids `Team.bin` uses.
+    pub nationality: u16,
     /// Raw 4-bit registered-position index; see [`PlayerBinRecord::position`].
     pub position_index: u8,
     pub market_value_eur: u32,
@@ -77,10 +89,11 @@ impl PlayerBinDatabase {
             if player_id == 0 {
                 continue;
             }
-            let name = read_text(record, NAME_OFFSET, NAME_SIZE);
-            if name.is_empty() {
-                continue;
-            }
+            let name = [NAME_OFFSET, JAPANESE_NAME_OFFSET]
+                .map(|offset| read_text(record, offset, NAME_SIZE))
+                .into_iter()
+                .find(|name| !name.is_empty());
+            let Some(name) = name else { continue };
             let position_index = (record[POSITION_OFFSET] >> 2) & 0x0F;
             let abilities = match Position::from_index(position_index) {
                 Some(_) => Some(decode_playerbin_record(&data, index * RECORD_SIZE)?),
@@ -91,6 +104,8 @@ impl PlayerBinDatabase {
                 name,
                 print_name: read_text(record, PRINT_NAME_OFFSET, NAME_SIZE),
                 age: u32::from(record[AGE_OFFSET] & 0x3F) + 15,
+                height: u32::from(record[HEIGHT_OFFSET] & 0x7F) + 100,
+                nationality: ((le_u32(record, NATIONALITY_OFFSET) >> 1) & 0x1FF) as u16,
                 position_index,
                 market_value_eur: u32::from_le_bytes([
                     record[MARKET_VALUE_OFFSET],
@@ -149,6 +164,8 @@ impl NativePlayers for PlayerBinDatabase {
             print_name: &record.print_name,
             position: record.position(),
             age: record.age,
+            height: record.height,
+            nationality: record.nationality,
             abilities: record.abilities.as_ref(),
         })
     }

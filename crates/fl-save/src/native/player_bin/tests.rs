@@ -42,6 +42,22 @@ fn decodes_record_fields() {
     assert!(player.abilities.is_some());
 }
 
+/// PES 2021 names a player in Japanese first (Senne Lammens).
+#[test]
+fn the_latin_name_counts() {
+    let put_name = |raw: &mut [u8], offset: usize, name: &str| {
+        raw[offset..][..name.len()].copy_from_slice(name.as_bytes());
+    };
+    let mut raw = record(134_931, "Senne Lammens", 0);
+    put_name(&mut raw, JAPANESE_NAME_OFFSET, "センヌ ラメンス");
+    let mut unnamed = record(134_932, "", 0);
+    put_name(&mut unnamed, JAPANESE_NAME_OFFSET, "センヌ ラメンス");
+    raw.extend(unnamed);
+    let database = PlayerBinDatabase::from_bytes(&raw).unwrap();
+    assert_eq!(database.get(134_931).unwrap().name, "Senne Lammens");
+    assert_eq!(database.get(134_932).unwrap().name, "センヌ ラメンス");
+}
+
 #[test]
 fn skips_unnamed_and_idless_records_and_replaces_duplicates_in_place() {
     let mut raw = record(1, "First", 0);

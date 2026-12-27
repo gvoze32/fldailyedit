@@ -13,7 +13,7 @@ use crate::api::{CancelToken, ErrorCode, Stage, UpdateError, UpdateParts};
 use crate::backup;
 use crate::log::{LogRecord, TransferLog, isoformat_utc};
 use crate::paths::StatePaths;
-use crate::report::{self, LeagueMove, SkippedRow};
+use crate::report::{self, ClubChanges, SkippedRow};
 
 /// What the commit stage produced.
 #[derive(Debug, Default)]
@@ -103,57 +103,68 @@ pub(crate) fn log_records(
         .collect()
 }
 
+/// What a run did, and what it left undone.
+pub(crate) struct Account<'a> {
+    pub scope: &'a str,
+    pub entries: &'a [LogRecord],
+    pub changes: &'a ClubChanges,
+    pub skipped: &'a [SkippedRow],
+    pub parts: &'a UpdateParts,
+    /// It looked at every transfer since the last update.
+    pub saw_everything: bool,
+    pub now: DateTime<Utc>,
+}
+
 /// Append the audit log and write the reports. Failures are returned as
 /// warnings: the save itself is already safely written. Returns the report
 /// files written (empty when writing them failed).
 pub(crate) fn publish_records(
     paths: &StatePaths,
-    scope: &str,
-    entries: &[LogRecord],
-    skipped: &[SkippedRow],
-    now: DateTime<Utc>,
-    parts: &UpdateParts,
-    league_moves: &[LeagueMove],
+    account: &Account<'_>,
 ) -> (Vec<PathBuf>, Vec<String>) {
     let mut warnings = Vec::new();
     let log = TransferLog::new(paths.transfer_log());
-    if let Err(error) = log.append(&log_records(entries, scope, now)) {
+    let records = log_records(account.entries, account.scope, account.now);
+    if let Err(error) = log.append(&records) {
         warnings.push(format!(
             "Save published, but the transfer log could not be updated: {error}"
         ));
     }
-    let reports = write_reports(paths, scope, entries, skipped, now, parts, league_moves)
-        .unwrap_or_else(|error| {
-            warnings.push(format!(
-                "Save published, but report generation failed: {error}"
-            ));
-            Vec::new()
-        });
+    let reports = write_reports(paths, account).unwrap_or_else(|error| {
+        warnings.push(format!(
+            "Save published, but report generation failed: {error}"
+        ));
+        Vec::new()
+    });
     (reports, warnings)
 }
 
 /// Write the report files of a run (also used for runs that changed
 /// nothing, so the not-applied report and the next run's window stay current).
-/// A run without transfers leaves the skipped-transfer file alone: it has
-/// checked no transfer, and that file seeds the next run's window.
+/// The skipped-transfer file seeds the next run's window: a run without
+/// transfers leaves it alone, and one that did not look at all of them keeps
+/// what earlier runs could not do yet.
 pub(crate) fn write_reports(
     paths: &StatePaths,
-    scope: &str,
-    entries: &[LogRecord],
-    skipped: &[SkippedRow],
-    now: DateTime<Utc>,
-    parts: &UpdateParts,
-    league_moves: &[LeagueMove],
+    account: &Account<'_>,
 ) -> Result<Vec<PathBuf>, report::ReportError> {
-    let rows = parts.transfers.then_some(skipped);
-    let note = parts_note(parts);
+    let parts = account.parts;
+    let dir = paths.reports_dir(account.scope);
+    let still_due = parts.transfers.then(|| {
+        if account.saw_everything {
+            return Vec::new();
+        }
+        let earlier = report::read_skipped(&dir.join(report::SKIPPED_TRANSFERS_FILENAME));
+        earlier.into_iter().filter(|row| row.retryable).collect()
+    });
     let written = report::write_reports_noted(
-        &paths.reports_dir(scope),
-        entries,
-        rows,
-        league_moves,
-        note.as_deref(),
-        now,
+        &dir,
+        account.entries,
+        account.skipped,
+        still_due.as_deref(),
+        account.changes,
+        parts_note(parts).as_deref(),
+        account.now,
     )?;
     let mut files = vec![written.markdown, written.html];
     if parts.transfers {
@@ -193,8 +204,13 @@ fn parts_note(parts: &UpdateParts) -> Option<String> {
     } else {
         " Transfers were not checked."
     };
+    let not_listed = if parts.tactics {
+        " Tactics changes are not itemised in this report."
+    } else {
+        ""
+    };
     Some(format!(
-        "Partial update: only {list} were updated.{unchecked} Formation, tactics and lineup changes are not itemised in this report."
+        "Partial update: only {list} were updated.{unchecked}{not_listed}"
     ))
 }
 
@@ -240,8 +256,19 @@ mod tests {
         assert_eq!(parts_note(&without_leagues), None);
         let note = parts_note(&lineups_only()).unwrap();
         assert!(
-            note.starts_with("Partial update: only formations, tactics and lineups were updated. Transfers were not checked."),
+            note.starts_with("Partial update: only formations, tactics and lineups were updated. Transfers were not checked. Tactics changes are not itemised"),
             "{note}"
+        );
+        let captains = UpdateParts {
+            captains: true,
+            formations: false,
+            tactics: false,
+            lineups: false,
+            ..lineups_only()
+        };
+        assert_eq!(
+            parts_note(&captains).unwrap(),
+            "Partial update: only captains were updated. Transfers were not checked."
         );
     }
 
@@ -254,21 +281,64 @@ mod tests {
         let skipped_file = reports.join(report::SKIPPED_TRANSFERS_FILENAME);
         std::fs::write(&skipped_file, "kept\n").unwrap();
         let now = Utc.with_ymd_and_hms(2026, 10, 24, 22, 25, 55).unwrap();
+        // Somebody whose shirt number is taken.
+        let refused: SkippedRow = serde_json::from_value(serde_json::json!({
+            "player_name": "Hugo Two", "reason": "shirt_number_taken", "relevant": true
+        }))
+        .unwrap();
 
-        let written =
-            write_reports(&paths, "/s/EDIT", &[], &[], now, &lineups_only(), &[]).unwrap();
+        let refused = [refused];
+        let partial = lineups_only();
+        let no_changes = ClubChanges::default();
+        let account = |skipped, parts, saw_everything| Account {
+            scope: "/s/EDIT",
+            entries: &[],
+            changes: &no_changes,
+            skipped,
+            parts,
+            saw_everything,
+            now,
+        };
+        let written = write_reports(&paths, &account(&refused, &partial, false)).unwrap();
         assert_eq!(written.len(), 2, "no skipped-transfer file reported");
         assert_eq!(std::fs::read_to_string(&skipped_file).unwrap(), "kept\n");
-        let markdown = std::fs::read_to_string(&written[0]).unwrap();
-        assert!(markdown.contains("> Partial update: only"), "{markdown}");
-        assert!(
-            !markdown.contains("No save changes were needed"),
-            "{markdown}"
-        );
+        for path in &written {
+            let report = std::fs::read_to_string(path).unwrap();
+            assert!(report.contains("Partial update: only"), "{report}");
+            assert!(report.contains("Hugo Two"), "{report}");
+            assert!(!report.contains("No save changes were needed"), "{report}");
+        }
 
-        let written =
-            write_reports(&paths, "/s/EDIT", &[], &[], now, &UpdateParts::FULL, &[]).unwrap();
+        let full = UpdateParts::FULL;
+        let written = write_reports(&paths, &account(&[], &full, true)).unwrap();
         assert_eq!(written.len(), 3);
         assert_eq!(std::fs::read_to_string(&skipped_file).unwrap(), "");
+
+        // An update of one club does not know what became of the others.
+        let row = |player: &str, reason: &str, retryable: bool| -> SkippedRow {
+            serde_json::from_value(serde_json::json!({
+                "player_name": player, "reason": reason, "retryable": retryable
+            }))
+            .unwrap()
+        };
+        let all = [
+            row("Awaited One", "not_yet_effective", true),
+            row("Hugo Two", "not_yet_effective", true),
+            row("Unknown Three", "player_not_matched", false),
+        ];
+        write_reports(&paths, &account(&all, &full, true)).unwrap();
+        let of_the_club = [row("Hugo Two", "destination_roster_full", true)];
+        let written = write_reports(&paths, &account(&of_the_club, &full, false)).unwrap();
+        let kept: Vec<(String, String)> = report::read_skipped(&skipped_file)
+            .into_iter()
+            .map(|row| (row.player_name, row.reason))
+            .collect();
+        let expected = [
+            ("Hugo Two", "destination_roster_full"),
+            ("Awaited One", "not_yet_effective"),
+        ];
+        assert_eq!(kept, expected.map(|(a, b)| (a.to_owned(), b.to_owned())));
+        let report = std::fs::read_to_string(&written[0]).unwrap();
+        assert!(!report.contains("Awaited One"), "{report}");
     }
 }

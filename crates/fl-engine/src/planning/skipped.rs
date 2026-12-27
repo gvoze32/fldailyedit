@@ -17,13 +17,78 @@ pub const SNAPSHOT_SOURCE: &str = "fotmob_squad";
 /// not yet effective, so the next run should look at the event again. Every
 /// other reason is a verdict on the event itself and must not keep the scrape
 /// window open forever.
-const RETRYABLE_REASONS: [&str; 5] = [
-    "not_yet_effective",
+const RETRYABLE_REASONS: [&str; 7] = [
+    NOT_YET_EFFECTIVE,
+    STILL_IN_SQUAD,
     "source_snapshot_missing",
     "snapshot_incomplete",
     "snapshot_coverage_low",
     "destination_roster_full",
+    CLUBS_UNREAD,
 ];
+
+/// The move has been announced and starts later.
+pub(super) const NOT_YET_EFFECTIVE: &str = "not_yet_effective";
+/// The loan has ended, and the player is not at the club any more.
+pub(super) const LOAN_OVER: &str = "loan_over";
+/// The live squad of the club a player is said to have left still has him.
+pub(super) const STILL_IN_SQUAD: &str = "still_in_squad";
+const CLUBS_UNREAD: &str = "clubs_unread";
+
+/// Why a player missing from his club's live squad stays there anyway.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum HeldRelease {
+    /// The squad has somebody of a similar name whom nobody else goes by.
+    SimilarName,
+    /// The squad has somebody of this name, who is nobody else of the save and
+    /// like him in everything else.
+    OtherName(String),
+    /// He is said to have joined this club, which is or may be one of the save
+    /// and whose squad was not seen.
+    JoinedUnseen(String),
+    /// He has left the club he had joined, and the squad of his old one was
+    /// not seen.
+    OwnClubUnseen(String),
+    /// He is this old, and live squads leave out most of an academy.
+    Young(u32),
+    /// This many squads were not seen, and he may have joined one of them.
+    ClubsUnread(usize),
+}
+
+impl HeldRelease {
+    fn reason(&self) -> &'static str {
+        match self {
+            Self::SimilarName => "similar_name_in_squad",
+            Self::OtherName(_) => "other_name_in_squad",
+            Self::JoinedUnseen(_) | Self::OwnClubUnseen(_) => "new_club_unconfirmed",
+            Self::Young(_) => "young_player_kept",
+            Self::ClubsUnread(_) => CLUBS_UNREAD,
+        }
+    }
+
+    fn detail(&self) -> String {
+        match self {
+            Self::SimilarName => {
+                "the live squad has a player of a similar name, who may be him".to_owned()
+            }
+            Self::OtherName(name) => format!(
+                "the live squad has {name}, of the same country, height, age and position, who may be him under another name"
+            ),
+            Self::JoinedUnseen(club) => format!(
+                "not in the live squad; one source has him at {club}, whose squad was not seen"
+            ),
+            Self::OwnClubUnseen(club) => format!(
+                "said to have joined {club}, whose live squad does not have him; he may be back, and the squad here is not known"
+            ),
+            Self::Young(age) => format!(
+                "not in the live squad, but squads leave out most academy players and he is only {age}"
+            ),
+            Self::ClubsUnread(count) => format!(
+                "not in the live squad, but he may have joined one of the {count} club(s) FotMob did not deliver"
+            ),
+        }
+    }
+}
 
 /// Whether a skip with this reason code is worth retrying on a later run.
 pub fn is_retryable_reason(reason: &str) -> bool {
@@ -119,6 +184,24 @@ impl SkippedTransfer {
             retryable: is_retryable_reason(reason),
         }
     }
+
+    /// Row for a player missing from his club's live squad who was not
+    /// released.
+    pub(super) fn held_release(player_name: &str, club: &str, held: HeldRelease) -> Self {
+        Self {
+            player_name: player_name.to_owned(),
+            from_team: club.to_owned(),
+            to_team: "Free Agent".to_owned(),
+            date: String::new(),
+            source: SNAPSHOT_SOURCE.to_owned(),
+            reason: held.reason().to_owned(),
+            detail: held.detail(),
+            relevant: true,
+            fotmob_player_id: None,
+            candidates: Vec::new(),
+            retryable: is_retryable_reason(held.reason()),
+        }
+    }
 }
 
 /// Provider events that were never applied because of their date.
@@ -139,7 +222,7 @@ pub fn pending_skipped(
                     "Provider gives no date inside the bounded scrape window".to_owned(),
                 ),
                 Some(when) if when.date_naive() > today => (
-                    "not_yet_effective",
+                    NOT_YET_EFFECTIVE,
                     format!("Effective {}; applied once it starts", when.date_naive()),
                 ),
                 Some(_) => (

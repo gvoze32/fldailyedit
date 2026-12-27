@@ -6,11 +6,11 @@ use fl_save::edit_file::EditFile;
 use fl_save::roster::{OverflowExplanation, OverflowQuery};
 
 use super::ports::{
-    ClubIdentity, OverflowSelector, PlayerHit, PlayerMatcher, PlayerQuery, PlayerRecord,
-    Resolution, RosterReader, ScoreContext, TeamHit, TeamMatcher,
+    ClubIdentity, OverflowSelector, PlayerHit, PlayerMatcher, PlayerQuery, Resolution,
+    RosterReader, TeamHit, TeamMatcher,
 };
 use crate::club_identity::ClubIdentityIndex;
-use crate::matcher::NameMatcher;
+use crate::matcher::{KnownNames, NameMatcher, PlayerFacts, Words};
 
 impl TeamMatcher for NameMatcher {
     fn match_team(&self, name: &str, threshold: Option<f64>) -> TeamHit {
@@ -37,28 +37,28 @@ impl PlayerMatcher for NameMatcher {
         }
     }
 
-    fn exact_player_candidates(&self, folded_name: &str) -> &[PlayerRecord] {
-        NameMatcher::exact_player_candidates(self, folded_name)
-    }
-
-    fn is_player_age_compatible(&self, player_id: u32, age: u32) -> bool {
-        NameMatcher::is_player_age_compatible(self, player_id, age)
-    }
-
     fn is_player_metadata_compatible(&self, player_id: u32, position: &str, age: u32) -> bool {
         NameMatcher::is_player_metadata_compatible(self, player_id, position, age)
-    }
-
-    fn score_player(&self, query_norm: &str, candidate_norm: &str, ctx: &ScoreContext<'_>) -> f64 {
-        NameMatcher::score_player(self, query_norm, candidate_norm, ctx)
     }
 
     fn player_names(&self, player_id: u32) -> &[(String, String)] {
         NameMatcher::player_names(self, player_id)
     }
 
-    fn player_position(&self, player_id: u32) -> &str {
-        NameMatcher::player_position(self, player_id)
+    fn known_names(&self, player_id: u32) -> Option<&KnownNames> {
+        NameMatcher::known_names(self, player_id)
+    }
+
+    fn players_with_word(&self, word: &str) -> &[u32] {
+        NameMatcher::players_with_word(self, word)
+    }
+
+    fn players_with_words(&self, words: &Words) -> &[u32] {
+        NameMatcher::players_with_words(self, words)
+    }
+
+    fn player_facts(&self, player_id: u32) -> PlayerFacts<'_> {
+        NameMatcher::player_facts(self, player_id)
     }
 }
 
@@ -73,6 +73,22 @@ impl ClubIdentity for ClubIdentityIndex {
 
     fn resolve_name(&self, name: &str) -> Resolution {
         ClubIdentityIndex::resolve_name(self, name)
+    }
+
+    fn is_denied(&self, fotmob_id: i64, team_id: u32) -> bool {
+        ClubIdentityIndex::is_denied(self, fotmob_id, team_id)
+    }
+
+    fn is_outside(&self, fotmob_id: i64, name: &str) -> bool {
+        ClubIdentityIndex::is_outside(self, fotmob_id, name)
+    }
+
+    fn may_be(&self, name: &str, fotmob_id: Option<i64>, team_id: u32) -> bool {
+        ClubIdentityIndex::may_be(self, name, fotmob_id, team_id)
+    }
+
+    fn is_common_word(&self, word: &str) -> bool {
+        ClubIdentityIndex::is_common_word(self, word)
     }
 
     fn bindings(&self) -> Vec<(i64, u32)> {

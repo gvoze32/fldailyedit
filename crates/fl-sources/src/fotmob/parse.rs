@@ -5,7 +5,7 @@
 //! never aborts the batch (a shifted payload never kills the whole club
 //! gather).
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::sync::LazyLock;
 
 use chrono::{DateTime, NaiveDate, Utc};
@@ -13,18 +13,20 @@ use regex::Regex;
 use scraper::{Html, Node};
 use serde_json::Value;
 
+use super::page::team_page_url;
 use crate::dates::{parse_iso_date, parse_iso_datetime};
 use crate::lenient::{
     display_str, int_or_zero, is_truthy, lenient_int, non_negative_u32, optional_positive_int,
     str_or_empty, trimmed,
 };
-use crate::model::{CaptainUpdate, SquadMember, SquadSnapshot, Transfer, TransferType};
+use crate::model::{
+    CaptainUpdate, ClubPage, PageTable, SquadMember, SquadSnapshot, Transfer, TransferType,
+};
 
-pub(crate) const MIN_COMPLETE_SQUAD_MEMBERS: usize = 11;
-
-pub(crate) fn team_api_url(team_id: i64) -> String {
-    format!("https://www.fotmob.com/api/data/teams?id={team_id}")
-}
+/// Fewer players are no squad.
+pub(crate) const MIN_SQUAD_MEMBERS: usize = 11;
+/// For so long the last match tells who is at a club.
+const LINEUP_DAYS: i64 = 30;
 
 /// Canonical team name of a team payload (`details.name`, `name`, else `fallback`).
 pub(crate) fn payload_team_name(data: &Value, fallback: &str) -> String {
@@ -101,20 +103,41 @@ pub(crate) fn parse_fotmob_item(item: &Value) -> Option<Transfer> {
         TransferType::Transfer
     };
 
+    // "Free agent" has a club id too (2). It must not end up beside the name
+    // of the club another source tells.
+    let club_id = |key: &str, club: &str| {
+        item.get(key)
+            .and_then(lenient_int)
+            .filter(|_| club != "Free Agent")
+    };
+    let from_club_id_fotmob = club_id("fromClubId", &from_club);
+    let to_club_id_fotmob = club_id("toClubId", &to_club);
     let from_club_full = non_empty_or(item.get("fromClubFullName"), &from_club);
     let to_club_full = non_empty_or(item.get("toClubFullName"), &to_club);
+    let date = str_or_empty(item.get("transferDate"));
+    let mut starts = str_or_empty(item.get("fromDate"));
+    if parse_iso_date(&starts).is_none_or(|day| parse_iso_date(&date).is_none_or(|d| day <= d)) {
+        starts.clear();
+    }
+    // Of other deals it is the end of the contract.
+    let mut ends = str_or_empty(item.get("toDate"));
+    if !is_loan || parse_iso_date(&ends).is_none() {
+        ends.clear();
+    }
     Some(Transfer {
         player_name,
         from_club,
         to_club,
-        date: str_or_empty(item.get("transferDate")),
+        date,
+        starts,
+        ends,
         transfer_type,
         fee: fee_text,
         position,
         is_loan,
         market_value: int_or_zero(item.get("marketValue")),
-        from_club_id_fotmob: item.get("fromClubId").and_then(lenient_int),
-        to_club_id_fotmob: item.get("toClubId").and_then(lenient_int),
+        from_club_id_fotmob,
+        to_club_id_fotmob,
         from_club_full_name: from_club_full,
         to_club_full_name: to_club_full,
         player_id_fotmob: optional_positive_int(item.get("playerId")),
@@ -163,7 +186,8 @@ pub enum Disposition {
     Drop,
 }
 
-/// Classify a dated event against `[start, end]` as of `today` (UTC).
+/// Classify a dated event against `[start, end]` as of `today` (UTC). A deal
+/// belongs to every window from its announcement until it starts.
 pub fn window_disposition(
     transfer: &Transfer,
     start: Option<NaiveDate>,
@@ -177,9 +201,10 @@ pub fn window_disposition(
             Disposition::Keep
         };
     };
+    let effective = parse_iso_date(transfer.effective_date()).unwrap_or(date);
     if date > today {
         Disposition::Pending
-    } else if end.is_some_and(|e| date > e) || start.is_some_and(|s| date < s) {
+    } else if end.is_some_and(|e| date > e) || start.is_some_and(|s| effective < s) {
         Disposition::Drop
     } else {
         Disposition::Keep
@@ -196,52 +221,47 @@ pub(crate) fn extract_transfers_from_team_data(
 ) -> (Vec<Transfer>, Vec<Transfer>) {
     let mut kept = Vec::new();
     let mut pending = Vec::new();
-    let Some(groups) = data
-        .get("transfers")
-        .and_then(|t| t.get("data"))
-        .and_then(Value::as_object)
-    else {
-        return (kept, pending);
-    };
-    for category in ["Players in", "Players out"] {
-        let Some(items) = groups.get(category).and_then(Value::as_array) else {
-            continue;
-        };
-        for raw in items {
-            let Some(transfer) = parse_fotmob_item(raw) else {
-                continue;
-            };
-            match window_disposition(&transfer, start, end, today) {
-                Disposition::Keep => kept.push(transfer),
-                Disposition::Pending => pending.push(transfer),
-                Disposition::Drop => {}
-            }
+    for transfer in listed_transfers(data) {
+        match window_disposition(&transfer, start, end, today) {
+            Disposition::Keep => kept.push(transfer),
+            Disposition::Pending => pending.push(transfer),
+            Disposition::Drop => {}
         }
     }
     (kept, pending)
+}
+
+fn listed_transfers(data: &Value) -> impl Iterator<Item = Transfer> {
+    let groups = data.get("transfers").and_then(|t| t.get("data"));
+    ["Players in", "Players out"]
+        .into_iter()
+        .filter_map(move |category| groups?.get(category)?.as_array())
+        .flatten()
+        .filter_map(parse_fotmob_item)
 }
 
 // ---------------------------------------------------------------------------
 // Squads
 // ---------------------------------------------------------------------------
 
-/// FotMob's detailed position line preferred over its broad role label.
-fn primary_squad_position(raw_member: &Value) -> String {
-    let first_detailed = match raw_member.get("positionIdsDesc") {
-        Some(Value::String(text)) => text
-            .split(',')
-            .map(|p| p.trim().to_uppercase())
-            .find(|p| !p.is_empty()),
+/// Every position FotMob lists, the usual one first; its broad role label
+/// when it lists none.
+fn squad_positions(raw_member: &Value) -> Vec<String> {
+    let mut positions: Vec<String> = match raw_member.get("positionIdsDesc") {
+        Some(Value::String(text)) => text.split(',').map(|p| p.trim().to_uppercase()).collect(),
         Some(Value::Array(items)) => items
             .iter()
             .map(|p| str_or_empty(Some(p)).trim().to_uppercase())
-            .find(|p| !p.is_empty()),
-        _ => None,
+            .collect(),
+        _ => Vec::new(),
     };
-    first_detailed.unwrap_or_else(|| match raw_member.get("role") {
-        Some(role @ Value::Object(_)) => trimmed(role.get("fallback")),
-        _ => String::new(),
-    })
+    positions.retain(|position| !position.is_empty());
+    if positions.is_empty()
+        && let Some(role @ Value::Object(_)) = raw_member.get("role")
+    {
+        positions.extend(Some(trimmed(role.get("fallback"))).filter(|role| !role.is_empty()));
+    }
+    positions
 }
 
 fn member_identity(player_id: Option<i64>, name: &str) -> (bool, i64, String) {
@@ -326,11 +346,15 @@ pub(crate) fn extract_squad_members(
             if !seen.insert(member_identity(player_id, &name)) {
                 continue;
             }
+            let positions = squad_positions(raw_member);
             members.push(SquadMember {
                 player_name: name,
                 player_id_fotmob: player_id,
-                position: primary_squad_position(raw_member),
+                position: positions.first().cloned().unwrap_or_default(),
+                positions,
                 nationality: trimmed(raw_member.get("countryName")),
+                country: trimmed(raw_member.get("ccode")),
+                height: non_negative_u32(int_or_zero(raw_member.get("height"))),
                 age: non_negative_u32(int_or_zero(raw_member.get("age"))),
                 shirt_number: shirt_number(raw_member),
             });
@@ -373,15 +397,82 @@ pub(crate) fn formation_label(value: &Value) -> Option<String> {
     None
 }
 
-/// Current-squad snapshot; undersized payloads are marked incomplete.
-pub(crate) fn extract_squad_snapshot(data: &Value, team_id: i64, team_name: &str) -> SquadSnapshot {
-    let members = extract_squad_members(data, team_id, team_name);
+/// The players of the club's last match, and those who missed it injured or
+/// suspended. Nobody once it is a while ago, and nobody who has left since.
+fn last_lineup_members(data: &Value, team_id: i64, today: NaiveDate) -> Vec<SquadMember> {
+    let lineup = data.get("overview").and_then(|o| o.get("lastLineupStats"));
+    let last_match = lineup
+        .and_then(|lineup| lineup.get("lastMatch"))
+        .and_then(|last| optional_positive_int(last.get("matchId")));
+    let played_on = finished_matches(data, team_id)
+        .into_iter()
+        .find(|played| Some(played.match_id) == last_match)
+        .map(|played| played.played_at.date_naive());
+    let Some(played_on) = played_on.filter(|day| (today - *day).num_days() <= LINEUP_DAYS) else {
+        return Vec::new();
+    };
+    let mut seen: HashSet<i64> = listed_transfers(data)
+        .filter(|deal| deal.from_club_id_fotmob == Some(team_id))
+        .filter(|deal| parse_iso_date(deal.effective_date()).is_none_or(|day| day >= played_on))
+        .filter_map(|deal| deal.player_id_fotmob)
+        .collect();
+    ["starters", "subs", "unavailable"]
+        .into_iter()
+        .filter_map(|group| lineup?.get(group)?.as_array())
+        .flatten()
+        .filter_map(|raw| {
+            let player_id = optional_positive_int(raw.get("id"))?;
+            let player_name = trimmed(raw.get("name"));
+            if player_name.is_empty() || !seen.insert(player_id) {
+                return None;
+            }
+            let line = raw.get("usualPlayingPositionId").and_then(lenient_int);
+            let position = match line {
+                Some(0) => "Keeper",
+                Some(1) => "Defender",
+                Some(2) => "Midfielder",
+                Some(3) => "Attacker",
+                _ => "",
+            };
+            Some(SquadMember {
+                player_name,
+                player_id_fotmob: Some(player_id),
+                position: position.to_owned(),
+                positions: Some(position.to_owned())
+                    .filter(|position| !position.is_empty())
+                    .into_iter()
+                    .collect(),
+                nationality: trimmed(raw.get("countryName")),
+                country: trimmed(raw.get("countryCode")),
+                height: 0,
+                age: non_negative_u32(int_or_zero(raw.get("age"))),
+                shirt_number: shirt_number(raw),
+            })
+        })
+        .collect()
+}
+
+/// The club's current squad as FotMob shows it, else who played last.
+pub(crate) fn extract_squad_snapshot(
+    data: &Value,
+    team_id: i64,
+    team_name: &str,
+    today: NaiveDate,
+) -> SquadSnapshot {
+    let mut members = extract_squad_members(data, team_id, team_name);
+    let complete = members.len() >= MIN_SQUAD_MEMBERS;
+    if !complete && !team_name.trim().is_empty() {
+        let played = last_lineup_members(data, team_id, today);
+        if played.len() > members.len() {
+            members = played;
+        }
+    }
     let formation = data
         .get("overview")
         .and_then(|o| o.get("lastLineupStats"))
         .and_then(|l| l.get("formation"))
         .and_then(formation_label);
-    let source_url = team_api_url(team_id);
+    let source_url = team_page_url(team_id);
     let primary_league_id = data
         .get("details")
         .and_then(|d| d.get("primaryLeagueId"))
@@ -390,7 +481,7 @@ pub(crate) fn extract_squad_snapshot(data: &Value, team_id: i64, team_name: &str
     SquadSnapshot {
         club_name: team_name.trim().to_owned(),
         team_id_fotmob: team_id,
-        complete: members.len() >= MIN_COMPLETE_SQUAD_MEMBERS,
+        complete,
         members,
         formation_source_url: if formation.is_some() {
             source_url.clone()
@@ -403,25 +494,70 @@ pub(crate) fn extract_squad_snapshot(data: &Value, team_id: i64, team_name: &str
     }
 }
 
+/// What the page says about the club itself.
+pub(crate) fn extract_club_page(data: &Value, team_id: i64, team_name: &str) -> ClubPage {
+    let details = data.get("details");
+    let text = |key: &str| trimmed(details.and_then(|d| d.get(key)));
+    let tables = data
+        .get("leagueTables")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|table| {
+            Some(PageTable {
+                league_id: optional_positive_int(table.get("leagueId"))?,
+                country: trimmed(table.get("country")),
+                teams: table
+                    .get("teams")?
+                    .as_array()?
+                    .iter()
+                    .filter_map(|team| {
+                        Some((optional_positive_int(team.get(0))?, trimmed(team.get(1))))
+                    })
+                    .collect(),
+            })
+        })
+        .collect();
+    let partners: BTreeMap<i64, String> = listed_transfers(data)
+        .flat_map(|deal| {
+            [
+                (deal.from_club_id_fotmob, deal.from_club),
+                (deal.to_club_id_fotmob, deal.to_club),
+            ]
+        })
+        .filter_map(|(id, name)| Some((id.filter(|id| *id > 0 && *id != team_id)?, name)))
+        .collect();
+    ClubPage {
+        team_id_fotmob: team_id,
+        name: team_name.trim().to_owned(),
+        short_name: text("shortName"),
+        country: text("country"),
+        women: text("gender").eq_ignore_ascii_case("female"),
+        league_id: optional_positive_int(details.and_then(|d| d.get("primaryLeagueId"))),
+        tables,
+        partners: partners.into_iter().collect(),
+    }
+}
+
 /// Shirt-number observations for squad members that carry a valid number.
-pub(crate) fn extract_shirt_number_updates(
-    data: &Value,
+pub(crate) fn shirt_number_updates(
+    members: &[SquadMember],
     team_id: i64,
     team_name: &str,
 ) -> Vec<Transfer> {
-    let source_url = team_api_url(team_id);
-    extract_squad_members(data, team_id, team_name)
-        .into_iter()
+    let source_url = team_page_url(team_id);
+    members
+        .iter()
         .filter(|member| member.shirt_number.is_some())
         .map(|member| Transfer {
-            player_name: member.player_name,
+            player_name: member.player_name.clone(),
             from_club: team_name.to_owned(),
             to_club: team_name.to_owned(),
             transfer_type: TransferType::ShirtNumberUpdate,
             shirt_number: member.shirt_number,
-            position: member.position,
+            position: member.position.clone(),
             age: member.age,
-            nationality: member.nationality,
+            nationality: member.nationality.clone(),
             from_club_id_fotmob: Some(team_id),
             to_club_id_fotmob: Some(team_id),
             from_club_full_name: team_name.to_owned(),
@@ -482,7 +618,7 @@ pub(crate) fn extract_captain(
         age: non_negative_u32(int_or_zero(member.get("age"))),
         nationality: trimmed(member.get("countryName")),
         source: "fotmob".to_owned(),
-        source_url: team_api_url(team_id),
+        source_url: team_page_url(team_id),
     })
 }
 
@@ -540,19 +676,17 @@ fn netloc_hostname(netloc: &str) -> String {
     host.to_lowercase()
 }
 
-/// Latest finished match page of a team (`teamForm` rows), as
-/// `(absolute page url, FotMob's label for this team in that match)`.
-pub(crate) fn latest_team_match_page(
-    data: &Value,
-    team_id: i64,
-) -> Option<(String, Option<String>)> {
-    struct Candidate {
-        played_at: DateTime<Utc>,
-        match_id: i64,
-        url: String,
-        label: Option<String>,
-    }
-    fn visit(value: &Value, team_id: i64, out: &mut Vec<Candidate>) {
+struct FinishedMatch {
+    played_at: DateTime<Utc>,
+    match_id: i64,
+    url: String,
+    /// FotMob's label for the team in that match.
+    label: Option<String>,
+}
+
+/// The team's latest finished matches (`teamForm` rows).
+fn finished_matches(data: &Value, team_id: i64) -> Vec<FinishedMatch> {
+    fn visit(value: &Value, team_id: i64, out: &mut Vec<FinishedMatch>) {
         match value {
             Value::Object(map) => {
                 if let Some(rows) = map
@@ -560,7 +694,7 @@ pub(crate) fn latest_team_match_page(
                     .and_then(|forms| forms.get(team_id.to_string()))
                     .and_then(Value::as_array)
                 {
-                    out.extend(rows.iter().filter_map(|row| candidate(row, team_id)));
+                    out.extend(rows.iter().filter_map(|row| finished(row, team_id)));
                 }
                 for nested in map.values() {
                     visit(nested, team_id, out);
@@ -574,7 +708,7 @@ pub(crate) fn latest_team_match_page(
             _ => {}
         }
     }
-    fn candidate(row: &Value, team_id: i64) -> Option<Candidate> {
+    fn finished(row: &Value, team_id: i64) -> Option<FinishedMatch> {
         let tooltip = row.get("tooltipText").filter(|t| t.is_object())?;
         let home = optional_positive_int(tooltip.get("homeTeamId"));
         let away = optional_positive_int(tooltip.get("awayTeamId"));
@@ -612,7 +746,7 @@ pub(crate) fn latest_team_match_page(
         } else {
             tooltip.get("awayTeam")
         };
-        Some(Candidate {
+        Some(FinishedMatch {
             played_at,
             match_id: parts.fragment.parse().ok()?,
             url: format!("https://www.fotmob.com{}", parts.path),
@@ -622,19 +756,21 @@ pub(crate) fn latest_team_match_page(
         })
     }
 
-    let mut candidates = Vec::new();
-    visit(data, team_id, &mut candidates);
-    let mut best: Option<Candidate> = None;
-    for candidate in candidates {
-        let better = best.as_ref().is_none_or(|current| {
-            (candidate.played_at, candidate.match_id, &candidate.url)
-                > (current.played_at, current.match_id, &current.url)
-        });
-        if better {
-            best = Some(candidate);
-        }
-    }
-    best.map(|c| (c.url, c.label))
+    let mut matches = Vec::new();
+    visit(data, team_id, &mut matches);
+    matches
+}
+
+/// The page of the team's latest finished match, as
+/// `(absolute page url, FotMob's label for this team in that match)`.
+pub(crate) fn latest_team_match_page(
+    data: &Value,
+    team_id: i64,
+) -> Option<(String, Option<String>)> {
+    finished_matches(data, team_id)
+        .into_iter()
+        .max_by(|a, b| (a.played_at, a.match_id, &a.url).cmp(&(b.played_at, b.match_id, &b.url)))
+        .map(|latest| (latest.url, latest.label))
 }
 
 /// Visible text of a rendered page (script/style/noscript removed), pieces

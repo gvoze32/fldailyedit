@@ -27,13 +27,13 @@ const FEED_URL: &str = "https://global.flashscore.ninja/2020/x/feed/tetr_{team_i
 const TEAM_TRANSFERS_URL: &str = "https://www.soccerway.com/team/{slug}/{team_id}/transfers/";
 /// Public Flashscore feed signature (an undocumented constant of the site).
 const FEED_SIGNATURE: &str = "SW9D1eZo";
-/// Keep optional corroboration bounded; callers can pass a larger value.
-pub const SOCCERWAY_DEFAULT_MAX_PAGES: usize = 1;
+/// Some 15 transfers each, the latest first: a busy summer takes three.
+pub const SOCCERWAY_DEFAULT_MAX_PAGES: usize = 4;
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
 pub const SOCCERWAY_SOURCE_TIMEOUT: Duration = Duration::from_secs(60);
-/// In-flight request cap; the shared client's per-host limit must allow it
-/// (`host_concurrency` for `s.livesport.services` and `global.flashscore.ninja`).
-pub const SOCCERWAY_CONCURRENCY: usize = 12;
+/// Clubs looked up at a time. One is searched on one host and read from
+/// another, so this keeps both busy at the client's 4 requests per host.
+pub const SOCCERWAY_CONCURRENCY: usize = 8;
 const HEADERS: [(&str, &str); 3] = [
     (
         "User-Agent",
@@ -45,7 +45,7 @@ const HEADERS: [(&str, &str); 3] = [
 
 static NON_SENIOR: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r"(?i)\b(?:women|woman|ladies|feminine|femenino|feminino|frauen|academy|youth|reserves?|primavera|u[ -]?\d{2}|ii|b)\b",
+        r"(?i)\b(?:women|woman|ladies|feminine|femenino|feminino|frauen|academy|youth|reserves?|primavera|u[ -]?\d{2}|ii|b)\b|\s[23]$",
     )
     .expect("non senior pattern")
 });
@@ -302,11 +302,50 @@ fn id_is(value: Option<&Value>, expected: f64) -> bool {
     value.and_then(Value::as_f64) == Some(expected)
 }
 
-/// The senior men's team of a search response matching `requested_name`.
+/// Whether `word` is `full` cut short: to its beginning, or to a few of its
+/// letters (`Utd`).
+fn is_cut_from(word: &str, full: &str) -> bool {
+    let mut letters = full.chars();
+    let mut in_order = word.chars().all(|letter| letters.any(|own| own == letter));
+    in_order &= word.chars().count() > 2 && word.chars().next() == full.chars().next();
+    full.starts_with(word) || in_order
+}
+
+/// How many words of `requested` a shorter way to write it covers. `None` when
+/// `found` is no such way: its words have to be those of the requested name, in
+/// full, cut short or as initials, bar the odd letter or two (`Atl. Madrid`,
+/// `PSG`, `Flamengo RJ`). `Inter Miami` is not one for `Inter`.
+fn words_covered(found: &str, requested: &str) -> Option<usize> {
+    let (found, requested) = (club_key(found), club_key(requested));
+    let own: Vec<&str> = requested.split_whitespace().collect();
+    let mut covered = HashSet::new();
+    for word in found.split_whitespace() {
+        let cut = (0..own.len()).filter(|&at| is_cut_from(word, own[at]));
+        let mut known: Vec<usize> = cut.collect();
+        let initials: Vec<char> = word.chars().collect();
+        if known.is_empty() && initials.len() > 1 {
+            let starts = |words: &[&str]| {
+                let starts = words.iter().map(|word| word.chars().next());
+                starts.eq(initials.iter().copied().map(Some))
+            };
+            let mut runs = own.windows(initials.len());
+            let run = runs.position(starts);
+            known.extend(run.into_iter().flat_map(|at| at..at + initials.len()));
+        }
+        if known.is_empty() && initials.len() > 2 {
+            return None;
+        }
+        covered.extend(known);
+    }
+    (!covered.is_empty()).then_some(covered.len())
+}
+
+/// The senior men's team of a search response matching `requested_name`:
+/// under that very name, else under the shorter one that leaves out least.
 pub fn candidate_team(payload: &Value, requested_name: &str) -> Option<SoccerwayTeam> {
     let items = payload.as_array()?;
+    let mut shortened: Option<(usize, SoccerwayTeam)> = None;
     let requested_has_category = NON_SENIOR.is_match(requested_name);
-    let requested_key = normalize(requested_name);
     let requested_club_key = club_key(requested_name);
     for item in items {
         let Some(item) = item.as_object() else {
@@ -336,15 +375,21 @@ pub fn candidate_team(payload: &Value, requested_name: &str) -> Option<Soccerway
         {
             continue;
         }
-        if normalize(&name) == requested_key || club_key(&name) == requested_club_key {
-            return Some(SoccerwayTeam {
-                name: requested_name.to_owned(),
-                slug,
-                team_id,
-            });
+        let team = SoccerwayTeam {
+            name: requested_name.to_owned(),
+            slug,
+            team_id,
+        };
+        if club_key(&name) == requested_club_key {
+            return Some(team);
+        }
+        if let Some(covered) = words_covered(&name, requested_name)
+            && shortened.as_ref().is_none_or(|(most, _)| covered > *most)
+        {
+            shortened = Some((covered, team));
         }
     }
-    None
+    shortened.map(|(_, team)| team)
 }
 
 /// Distinct usable club names (placeholders and duplicates removed).
@@ -417,13 +462,18 @@ async fn fetch_team_transfers(
         let url = FEED_URL
             .replace("{team_id}", &team.team_id)
             .replace("{page}", &page.to_string());
-        let payload = get_ok_text(
-            client,
-            Request::get(url)
-                .headers(HEADERS)
-                .header("X-Fsign", FEED_SIGNATURE),
-        )
-        .await?;
+        let request = Request::get(url)
+            .headers(HEADERS)
+            .header("X-Fsign", FEED_SIGNATURE);
+        let payload = match get_ok_text(client, request).await {
+            Ok(payload) => payload,
+            // The newer rows are read already.
+            Err(error) if page > 1 => {
+                tracing::debug!(team = team.name, page, %error, "Soccerway page unavailable");
+                break;
+            }
+            Err(error) => return Err(error),
+        };
         let rows = parse_feed_rows(&payload);
         if rows.is_empty() {
             break;
@@ -456,16 +506,14 @@ async fn fetch_club(
     end_date: Option<NaiveDate>,
     max_pages: usize,
 ) -> Option<ClubFeed> {
+    // One permit for both steps: whoever is found is read before the next
+    // club is searched, so the source has results when its time is up.
+    let _permit = gate.acquire().await.expect("gate is never closed");
     let outcome = async {
-        let team = {
-            let _permit = gate.acquire().await.expect("gate is never closed");
-            resolve_team(client, team_name).await?
-        };
-        let Some(team) = team else {
+        let Some(team) = resolve_team(client, team_name).await? else {
             tracing::debug!(team = team_name, "Soccerway could not resolve team");
             return Ok(None);
         };
-        let _permit = gate.acquire().await.expect("gate is never closed");
         fetch_team_transfers(client, &team, start_date, end_date, max_pages)
             .await
             .map(Some)
@@ -494,7 +542,7 @@ pub struct SoccerwayRequest {
 }
 
 impl SoccerwayRequest {
-    /// Defaults: `Auto` window, no `since`, one page per club, 60 s budget.
+    /// Defaults: `Auto` window, no `since`, 60 s budget.
     pub fn new(today: NaiveDate, club_names: Vec<String>) -> Self {
         Self {
             since: None,
@@ -589,4 +637,84 @@ pub async fn fetch_soccerway_transfers(
         "Soccerway dated corroboration routes"
     );
     Ok(unique)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_club_is_found_under_a_shorter_name_too() {
+        let found = |names: &[&str], requested: &str| {
+            let items: Vec<Value> = names
+                .iter()
+                .map(|name| {
+                    serde_json::json!({
+                        "id": name, "url": "slug", "name": name,
+                        "type": {"id": 2}, "sport": {"id": 1}, "gender": {"id": 1},
+                    })
+                })
+                .collect();
+            candidate_team(&Value::Array(items), requested).map(|team| team.team_id)
+        };
+        for (listed, requested) in [
+            ("Atl. Madrid", "Atlético Madrid"),
+            ("U. De Chile", "Universidad de Chile"),
+            ("Heracles", "Heracles Almelo"),
+            ("Remo", "Clube do Remo"),
+            ("Heidenheim", "1. FC Heidenheim"),
+            ("Flamengo RJ", "Flamengo"),
+            ("Yokohama F. Marinos", "Yokohama Marinos"),
+        ] {
+            let (youth, reserves) = (format!("{listed} U19"), format!("{listed} 2"));
+            assert_eq!(
+                found(&["Another City", &youth, &reserves, listed], requested).as_deref(),
+                Some(listed)
+            );
+        }
+        let vitorias = ["Vitoria", "V. Guimaraes", "Vitoria Guimaraes SC"];
+        for (listed, requested, best, why) in [
+            (
+                &vitorias[..],
+                "Vitória Guimarães",
+                vitorias[2],
+                "the very name",
+            ),
+            (
+                &vitorias[..2],
+                "Vitória Guimarães",
+                vitorias[1],
+                "most of it",
+            ),
+            (
+                &["FC United", "Manchester Utd"],
+                "Manchester United",
+                "Manchester Utd",
+                "Utd",
+            ),
+            (
+                &["PSG", "Paris FC"],
+                "Paris Saint-Germain",
+                "PSG",
+                "initials",
+            ),
+            (
+                &["Sydney FC", "WS Wanderers"],
+                "Western Sydney Wanderers",
+                "WS Wanderers",
+                "both",
+            ),
+            (
+                &["FC Porto", "Porto 04"],
+                "Porto Novo",
+                "FC Porto",
+                "the first of two",
+            ),
+        ] {
+            assert_eq!(found(listed, requested).as_deref(), Some(best), "{why}");
+        }
+        assert_eq!(found(&["Inter Miami", "Internacional"], "Inter"), None);
+        assert_eq!(found(&["Manchester Utd", "USA"], "BG Pathum United"), None);
+        assert_eq!(found(&["AB", "Everton Chi"], "Everton"), None);
+    }
 }

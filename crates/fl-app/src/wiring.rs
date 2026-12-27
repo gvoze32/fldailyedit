@@ -2,6 +2,7 @@
 
 use std::sync::Arc;
 
+use fl_engine::Services;
 use fl_engine::api::{
     CancelToken, Environment, Progress, UpdateError, UpdateRequest, UpdateResult,
 };
@@ -10,10 +11,15 @@ use crate::engine::Engine;
 
 /// The engine the app ships with.
 pub fn engine() -> Arc<dyn Engine> {
-    Arc::new(LinkedEngine)
+    Arc::new(LinkedEngine {
+        services: Services::live(),
+    })
 }
 
-struct LinkedEngine;
+struct LinkedEngine {
+    /// Kept, so that an update need not download what its preview has read.
+    services: Services,
+}
 
 impl Engine for LinkedEngine {
     fn run(
@@ -23,7 +29,7 @@ impl Engine for LinkedEngine {
         progress: &mut dyn FnMut(Progress),
         cancel: &CancelToken,
     ) -> Result<UpdateResult, UpdateError> {
-        fl_engine::run_update(request, env, progress, cancel)
+        fl_engine::run_update_with(request, env, &self.services, progress, cancel)
     }
 
     fn recent_log(&self, env: &Environment, count: usize) -> anyhow::Result<String> {

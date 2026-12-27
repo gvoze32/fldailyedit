@@ -210,7 +210,7 @@ pub struct TeamInfo {
 }
 
 /// Native (Player.bin) metadata of one player, borrowed from the database.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, Default)]
 pub struct NativePlayer<'a> {
     pub player_id: u32,
     pub name: &'a str,
@@ -218,6 +218,10 @@ pub struct NativePlayer<'a> {
     /// `None` when the record's position code is outside `0..13`.
     pub position: Option<Position>,
     pub age: u32,
+    /// Height in centimetres; 0 = unknown.
+    pub height: u32,
+    /// The game's country id, the ids `Team.bin` uses; 0 = unknown.
+    pub nationality: u16,
     /// `None` when the abilities could not be decoded.
     pub abilities: Option<&'a PlayerAbilities>,
 }

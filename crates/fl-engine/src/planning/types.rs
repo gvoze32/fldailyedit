@@ -5,6 +5,8 @@ use std::collections::HashMap;
 use fl_save::roster::OverflowExplanation;
 use fl_sources::model::{Transfer, TransferType};
 
+use super::skipped::is_retryable_reason;
+
 /// Roster lists per team (non-zero player ids in slot order), the shape the
 /// matcher reads as context.
 pub type RosterMap = HashMap<u32, Vec<u32>>;
@@ -18,8 +20,9 @@ pub enum Side {
     /// Free agent or a club the save does not contain.
     #[default]
     Outside,
-    /// The name or id could not be pinned to one save club. Never treated as
-    /// "outside": that would turn a move into a save club into a release.
+    /// The name or id could not be pinned to one save club. An event never
+    /// takes that for "outside", which would turn a move into a save club into
+    /// a release: only a live squad that lacks the player releases him.
     Unresolved,
     Team(u32),
 }
@@ -117,12 +120,21 @@ impl MatchedTransfer {
         self.player_id.is_some() && self.from.is_outside() && self.to.is_team()
     }
 
-    /// The player and at least one valid roster action are known.
+    /// The player and at least one valid roster action are known, and nothing
+    /// speaks against it.
     pub fn is_fully_matched(&self) -> bool {
-        self.is_club_transfer()
-            || self.is_release()
-            || self.is_sign()
-            || (self.is_shirt_update() && self.player_id.is_some() && self.to.is_team())
+        self.skip.is_none()
+            && (self.is_club_transfer()
+                || self.is_release()
+                || self.is_sign()
+                || (self.is_shirt_update() && self.player_id.is_some() && self.to.is_team()))
+    }
+
+    /// The event is clear, it just has not come about yet.
+    pub fn is_awaited(&self) -> bool {
+        self.skip
+            .as_ref()
+            .is_some_and(|skip| is_retryable_reason(&skip.reason))
     }
 
     pub fn action_type(&self) -> &'static str {

@@ -2,7 +2,9 @@
 
 use std::collections::{HashMap, HashSet};
 
+use chrono::NaiveDate;
 use fl_save::model::TeamData;
+use fl_sources::fotmob::team_page_url;
 use fl_sources::model::{SquadMember, SquadSnapshot, Transfer, TransferType, VerificationStatus};
 
 use crate::matcher::{NameMatcher, PlayerAttrs};
@@ -11,6 +13,9 @@ use crate::planning::{
     Resolution, RosterPlanInput, RosterPlanOutput, Side, build_already_applied,
     build_superseded_loan_sources, match_transfers_statefully, plan_roster_actions,
 };
+
+/// The day the scenarios play on.
+pub const TODAY: NaiveDate = NaiveDate::from_ymd_opt(2026, 10, 24).expect("a real day");
 
 /// A matcher loaded with the given players and teams.
 pub fn matcher(players: &[(&str, u32)], teams: &[(&str, u32)]) -> NameMatcher {
@@ -49,6 +54,10 @@ pub struct FakeIdentity<'a> {
     pub bindings: Vec<(i64, u32)>,
     pub names: HashMap<String, Resolution>,
     pub matcher: Option<&'a NameMatcher>,
+    /// `(FotMob id, save club)` pairs known to be different clubs.
+    pub denied: Vec<(i64, u32)>,
+    /// Names that cannot mean this save club.
+    pub never: Vec<(String, u32)>,
 }
 
 pub fn identity<'a>(bindings: &[(i64, u32)], matcher: Option<&'a NameMatcher>) -> FakeIdentity<'a> {
@@ -56,6 +65,8 @@ pub fn identity<'a>(bindings: &[(i64, u32)], matcher: Option<&'a NameMatcher>) -
         bindings: bindings.to_vec(),
         names: HashMap::new(),
         matcher,
+        denied: Vec::new(),
+        never: Vec::new(),
     }
 }
 
@@ -92,6 +103,15 @@ impl ClubIdentity for FakeIdentity<'_> {
 
     fn bindings(&self) -> Vec<(i64, u32)> {
         self.bindings.clone()
+    }
+
+    fn is_denied(&self, fotmob_id: i64, team_id: u32) -> bool {
+        self.denied.contains(&(fotmob_id, team_id))
+    }
+
+    fn may_be(&self, name: &str, _: Option<i64>, team_id: u32) -> bool {
+        let mut never = self.never.iter();
+        !never.any(|(other, team)| other == name && *team == team_id)
     }
 }
 
@@ -190,7 +210,7 @@ pub fn snapshot(club: &str, fotmob_team_id: i64, members: Vec<SquadMember>) -> S
         club_name: club.to_owned(),
         team_id_fotmob: fotmob_team_id,
         members,
-        source_url: format!("https://www.fotmob.com/api/data/teams?id={fotmob_team_id}"),
+        source_url: team_page_url(fotmob_team_id),
         complete: true,
         primary_league_id: None,
         formation: None,
@@ -200,7 +220,7 @@ pub fn snapshot(club: &str, fotmob_team_id: i64, members: Vec<SquadMember>) -> S
 
 /// An enabled destination-only roster signal.
 pub fn registration(name: &str, to_club: &str, to_fotmob: i64, fotmob_player: i64) -> Transfer {
-    let url = format!("https://www.fotmob.com/api/data/teams?id={to_fotmob}");
+    let url = team_page_url(to_fotmob);
     Transfer {
         player_name: name.to_owned(),
         to_club: to_club.to_owned(),
@@ -242,8 +262,10 @@ pub struct MatchRun<'a> {
     pub history: Vec<HistoryEntry>,
     pub identity: Option<&'a dyn ClubIdentity>,
     pub snapshots: Vec<SquadSnapshot>,
+    pub reports: Vec<Transfer>,
     pub player_names: HashMap<u32, String>,
     pub shirt_numbers: Option<crate::planning::ShirtNumbers>,
+    pub today: NaiveDate,
 }
 
 impl<'a> MatchRun<'a> {
@@ -257,8 +279,10 @@ impl<'a> MatchRun<'a> {
             history: Vec::new(),
             identity: None,
             snapshots: Vec::new(),
+            reports: Vec::new(),
             player_names: HashMap::new(),
             shirt_numbers: None,
+            today: TODAY,
         }
     }
 
@@ -272,9 +296,12 @@ impl<'a> MatchRun<'a> {
             history: &self.history,
             club_identity: self.identity,
             squad_snapshots: &self.snapshots,
+            reports: &self.reports,
             player_names: &self.player_names,
             team_shirt_numbers: self.shirt_numbers.as_ref(),
             squad_moves: true,
+            unread_clubs: 0,
+            today: self.today,
         })
     }
 }
@@ -318,13 +345,25 @@ pub fn plan_with_superseded(
     plan_roster_actions(&RosterPlanInput {
         matches,
         teams: &slots,
+        team_names: &named(rosters),
         club_ids,
         overflow,
         superseded_loan_sources: superseded,
         already_applied: &[],
         allow_overflow_release,
         live_squad_ids,
+        whereabouts: &live_squad_ids
+            .iter()
+            .flat_map(|(&club, players)| players.iter().map(move |&player| (player, Some(club))))
+            .collect(),
+        unread_clubs: &HashSet::new(),
     })
+}
+
+/// Every club by a name: `Club 7`.
+fn named(rosters: &[TeamData]) -> HashMap<u32, String> {
+    let ids = rosters.iter().map(|team| team.team_id);
+    ids.map(|id| (id, format!("Club {id}"))).collect()
 }
 
 /// Plan roster actions like a rerun: `history` is the transfer log of the save,
@@ -342,12 +381,15 @@ pub fn plan_with_log(
     plan_roster_actions(&RosterPlanInput {
         matches,
         teams: &slots,
+        team_names: &named(rosters),
         club_ids,
         overflow: &NoOverflow,
         superseded_loan_sources: &build_superseded_loan_sources(matches, history),
         already_applied: &build_already_applied(matches, history),
         allow_overflow_release: true,
         live_squad_ids: &HashMap::new(),
+        whereabouts: &HashMap::new(),
+        unread_clubs: &HashSet::new(),
     })
 }
 

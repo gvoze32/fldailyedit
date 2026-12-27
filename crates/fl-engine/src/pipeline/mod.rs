@@ -8,6 +8,7 @@
 //! cache or lock file.
 
 pub(crate) mod apply;
+mod clubs;
 pub(crate) mod commit;
 pub(crate) mod context;
 mod leagues;
@@ -16,14 +17,17 @@ mod records;
 pub(crate) mod verify;
 pub mod window;
 
-use std::collections::HashSet;
+use std::collections::BTreeSet;
 
 use chrono::NaiveDate;
-use fl_sources::dates::parse_iso_datetime;
-use fl_sources::model::ScrapeResult;
+use fl_sources::dates::{parse_iso_datetime, previous_window_start};
+use fl_sources::http::HttpClient;
+use fl_sources::leagues::TeamLeague;
+use fl_sources::model::{ClubPage, ScrapeResult};
 
 use self::apply::{Applied, ApplyInput};
-use self::commit::Committed;
+use self::clubs::{LivePages, SaveFacts};
+use self::commit::{Account, Committed};
 use self::context::Context;
 use self::prepare::{Prepared, fail};
 use crate::api::{
@@ -31,13 +35,14 @@ use crate::api::{
     UpdateError, UpdateParts, UpdateRequest, UpdateResult,
 };
 use crate::club_identity::NameResolution;
-use crate::log::{LogRecord, TransferLog};
+use crate::log::{self, LogRecord, TransferLog};
+use crate::pages::PageCaches;
 use crate::paths::StatePaths;
 use crate::planning::{
     self, HistoryEntry, Plan, PlanInput, SkippedTransfer as PlannedSkip, sort_events,
 };
-use crate::report::{self, SkippedRow, read_skipped, sort_skipped};
-use crate::scrape::{Emit, ScrapePlan, Scraped, needs_club_pages, scrape};
+use crate::report::{self, ClubChanges, SkippedRow, read_skipped, sort_skipped};
+use crate::scrape::{Emit, SaveClub, ScrapePlan, Scraped, needs_club_pages, scrape};
 use crate::services::Services;
 
 /// Rounds of planning and applying one run may take before it stops and asks
@@ -101,6 +106,11 @@ pub fn run_update_with(
 struct Run {
     prepared: Prepared,
     context: Context,
+    pages: PageCaches,
+    /// What earlier updates did to this save, as far as it still shows.
+    log: Vec<LogRecord>,
+    /// See [`LogRecord::follows`].
+    follows: Option<String>,
 }
 
 /// The first progress line of the fetch stage, naming what is fetched.
@@ -144,7 +154,31 @@ impl Run {
         cancel.check(Stage::Validating)?;
         let context = context::load(&mut prepared, request, services, paths, reporter, cancel)?;
         cancel.check(Stage::Validating)?;
-        Ok(Self { prepared, context })
+        let pages = services.preview_pages.caches(paths, request.dry_run);
+        let pages = pages.map_err(|error| {
+            failure(
+                ErrorCode::Internal,
+                Stage::Fetching,
+                format!("Could not create a scratch directory: {error}"),
+            )
+        })?;
+        let mut log = TransferLog::new(paths.transfer_log()).read(Some(&prepared.scope), false);
+        let undone = log::forget_undone_updates(&mut log, &context.clubs_of_players());
+        let last = log.last().map(|record| record.timestamp.clone());
+        let follows = undone.then(|| last.unwrap_or_default());
+        if undone {
+            reporter.say(
+                Stage::Validating,
+                "The save does not show the last update (restored or replaced?): doing it again",
+            );
+        }
+        Ok(Self {
+            prepared,
+            context,
+            pages,
+            log,
+            follows,
+        })
     }
 
     fn finish(
@@ -159,10 +193,11 @@ impl Run {
 
         // Fetch.
         reporter.say(Stage::Fetching, fetch_label(&request.parts));
+        let (scraped, saw_everything) = self.fetch(request, paths, services, reporter, cancel)?;
         let Scraped {
             result: mut scraped,
             warnings: scrape_warnings,
-        } = self.fetch(request, paths, services, reporter, cancel)?;
+        } = scraped;
         warnings.extend(scrape_warnings);
         cancel.check(Stage::Fetching)?;
         sort_events(&mut scraped.transfers);
@@ -193,15 +228,17 @@ impl Run {
                     (_, _) => format!("Matching again on the updated rosters (round {round})"),
                 },
             );
-            let plan = self.plan(
-                request,
-                paths,
-                services,
-                &scraped,
-                &round_history,
-                reporter,
-                cancel,
-            )?;
+            cancel.check(Stage::Matching)?;
+            if round == 1
+                && !request.dry_run
+                && let Err(error) = self.context.identity.save()
+            {
+                reporter.say(
+                    Stage::Matching,
+                    format!("⚠ Could not cache learned club identities: {error}"),
+                );
+            }
+            let plan = self.plan(request, services, &scraped, &round_history, reporter);
             cancel.check(Stage::Matching)?;
 
             reporter.say(Stage::Applying, "Applying verified changes to the save");
@@ -227,12 +264,10 @@ impl Run {
                 }
             };
             warnings.extend(this_round.warnings.iter().cloned());
-            if !request.parts.transfers {
-                // Without a transfer check these records must not move the
-                // next automatic window.
-                for entry in &mut this_round.entries {
-                    entry.window_neutral = true;
-                }
+            for entry in &mut this_round.entries {
+                // The next automatic run has to look at the rest.
+                entry.window_neutral |= !saw_everything;
+                entry.follows.clone_from(&self.follows);
             }
             cancel.check(Stage::Applying)?;
 
@@ -269,11 +304,18 @@ impl Run {
 
         // Promotion and relegation: the save's league structure, independent of
         // the transfer rounds above. Trouble reaching FotMob only warns.
-        let mut league_moves = Vec::new();
+        let mut changes = ClubChanges::default();
         if request.parts.leagues {
+            let known: Vec<TeamLeague> = scraped
+                .club_pages
+                .iter()
+                .filter_map(ClubPage::league)
+                .collect();
             match leagues::run(
                 &mut self.prepared.edit,
                 &self.context.identity,
+                &known,
+                &self.pages.teams,
                 services,
                 reporter,
                 cancel,
@@ -283,7 +325,7 @@ impl Run {
                     warnings.extend(moved.warnings);
                     applied.counts.league_moves =
                         u32::try_from(moved.moves.len()).unwrap_or(u32::MAX);
-                    league_moves = moved.moves;
+                    changes.leagues = moved.moves;
                 }
                 Err(error) => {
                     self.rollback();
@@ -293,19 +335,19 @@ impl Run {
             cancel.check(Stage::Applying)?;
         }
 
-        let skipped = if request.parts.transfers {
-            self.skipped_rows(&plan, &applied)
+        // Without the transfers only shirt numbers are changed, and refused.
+        let unplanned: &[PlannedSkip] = if request.parts.transfers {
+            &plan.skipped
         } else {
-            // No transfer was checked, so nothing was skipped.
-            Vec::new()
+            &[]
         };
+        let skipped = self.skipped_rows(unplanned.iter().chain(&applied.refused));
         let counts = applied.counts;
 
         if !applied.is_effective() {
             reporter.say(Stage::Applying, "No effective changes to apply");
-            return self.unchanged(
-                request, paths, services, skipped, counts, warnings, reporter,
-            );
+            let undone = (skipped, saw_everything);
+            return self.unchanged(request, paths, services, undone, counts, warnings, reporter);
         }
 
         // Verify.
@@ -331,15 +373,16 @@ impl Run {
             written_sha256,
         } = commit::write_save(&mut self.prepared, paths, services.clock.now(), cancel)
             .inspect_err(|_| self.rollback())?;
-        let (report_paths, publish_warnings) = commit::publish_records(
-            paths,
-            &self.prepared.scope,
-            &applied.entries,
-            &skipped,
-            services.clock.now(),
-            &request.parts,
-            &league_moves,
-        );
+        let account = Account {
+            scope: &self.prepared.scope,
+            entries: &applied.entries,
+            changes: &changes,
+            skipped: &skipped,
+            parts: &request.parts,
+            saw_everything,
+            now: services.clock.now(),
+        };
+        let (report_paths, publish_warnings) = commit::publish_records(paths, &account);
         warnings.extend(publish_warnings);
         Ok(UpdateResult {
             target_path: request.target_path().to_path_buf(),
@@ -387,7 +430,7 @@ impl Run {
         request: &UpdateRequest,
         paths: &StatePaths,
         services: &Services,
-        skipped: Vec<SkippedRow>,
+        (skipped, saw_everything): (Vec<SkippedRow>, bool),
         counts: ChangeCounts,
         mut warnings: Vec<String>,
         reporter: &mut Reporter<'_>,
@@ -395,17 +438,16 @@ impl Run {
         let report_paths = if request.dry_run {
             Vec::new()
         } else {
-            let now = services.clock.now();
-            commit::write_reports(
-                paths,
-                &self.prepared.scope,
-                &[],
-                &skipped,
-                now,
-                &request.parts,
-                &[],
-            )
-            .unwrap_or_else(|error| {
+            let account = Account {
+                scope: &self.prepared.scope,
+                entries: &[],
+                changes: &ClubChanges::default(),
+                skipped: &skipped,
+                parts: &request.parts,
+                saw_everything,
+                now: services.clock.now(),
+            };
+            commit::write_reports(paths, &account).unwrap_or_else(|error| {
                 let warning = format!("Could not write the not-applied report: {error}");
                 reporter.say(Stage::Complete, format!("⚠ {warning}"));
                 warnings.push(warning);
@@ -423,18 +465,15 @@ impl Run {
         })
     }
 
-    fn skipped_rows(&self, plan: &Plan, applied: &Applied) -> Vec<SkippedRow> {
-        let mut rows: Vec<SkippedRow> = plan
-            .skipped
-            .iter()
-            .chain(&applied.refused)
-            .map(|item| skipped_row(item, &self.prepared.scope))
-            .collect();
+    fn skipped_rows<'p>(&self, items: impl Iterator<Item = &'p PlannedSkip>) -> Vec<SkippedRow> {
+        let scope = &self.prepared.scope;
+        let mut rows: Vec<SkippedRow> = items.map(|item| skipped_row(item, scope)).collect();
         sort_skipped(&mut rows);
         rows
     }
 
-    /// Previous run's window inputs → scope → providers.
+    /// Previous run's window inputs → scope → providers. Tells as well whether
+    /// all the transfers were seen that an automatic run would have looked at.
     fn fetch(
         &mut self,
         request: &UpdateRequest,
@@ -442,15 +481,30 @@ impl Run {
         services: &Services,
         reporter: &mut Reporter<'_>,
         cancel: &CancelToken,
-    ) -> Result<Scraped, UpdateError> {
+    ) -> Result<(Scraped, bool), UpdateError> {
         let stage = Stage::Fetching;
         let now = services.clock.now();
         let today = now.date_naive();
 
-        let club_filter = request
+        let requested = request
             .club
             .as_deref()
-            .map(|text| self.resolve_club_filter(text))
+            .map(|text| self.requested_clubs(text))
+            .transpose()?;
+        if needs_club_pages(&request.parts) {
+            let requested = requested.as_deref();
+            let mut pages = LivePages {
+                services,
+                reporter,
+                cancel,
+                cache_dir: self.pages.teams.clone(),
+                slugs: self.context.identity.slugs(),
+                now,
+            };
+            self.settle_clubs(requested, &mut pages)?;
+        }
+        let club_filter = requested
+            .map(|requested| self.fotmob_ids(&requested))
             .transpose()?;
         let save_since = self
             .prepared
@@ -458,6 +512,9 @@ impl Run {
             .then(|| self.save_since_date(paths, today));
         let scope =
             window::resolve_scope(&request.window, club_filter.is_some(), save_since, today);
+        let due_since = save_since.unwrap_or_else(|| previous_window_start(today));
+        let covers_all =
+            request.parts.transfers && club_filter.is_none() && scope.covers(due_since, today);
 
         let mut bound: Vec<i64> = self
             .context
@@ -476,40 +533,78 @@ impl Run {
             ));
         }
 
-        // A dry run keeps its caches out of the state directory.
-        let scratch = if request.dry_run {
-            Some(tempfile::tempdir().map_err(|error| {
-                failure(
-                    ErrorCode::Internal,
-                    stage,
-                    format!("Could not create a scratch directory: {error}"),
-                )
-            })?)
-        } else {
-            None
-        };
-        let (team_cache_dir, tactics_cache) = match &scratch {
-            Some(dir) => (
-                dir.path().join("fotmob_team_cache"),
-                dir.path().join("fotmob_tactics_cache.json"),
-            ),
-            None => (paths.team_cache_dir(), paths.tactics_cache()),
-        };
         let plan = ScrapePlan {
             scope,
             club_filter,
             bound_club_ids: bound,
+            team_slugs: self.context.identity.slugs(),
             now,
-            team_cache_dir: Some(team_cache_dir),
-            tactics_cache: Some(tactics_cache),
+            team_cache_dir: self.pages.teams.clone(),
+            tactics_cache: self.pages.tactics.clone(),
             parts: request.parts,
         };
-        run_scrape(&plan, services, reporter, cancel)
+        let identity = &self.context.identity;
+        let save_club = |name: &str| match identity.resolve_name(name) {
+            NameResolution::Team(team) => Some(SaveClub {
+                fotmob_id: identity.fotmob_for_pes(team),
+            }),
+            _ => None,
+        };
+        let scraped = drive(services, reporter, cancel, async |http, emit| {
+            scrape(&http, &plan, &save_club, cancel, &emit).await
+        })?;
+        let read_all = !scraped.result.unread_clubs.iter().any(|club| club.exists);
+        Ok((scraped, covers_all && read_all))
+    }
+
+    /// Settle which FotMob club each save club is, from the clubs' own pages.
+    fn settle_clubs(
+        &mut self,
+        requested: Option<&[RequestedClub]>,
+        pages: &mut LivePages<'_, '_>,
+    ) -> Result<(), UpdateError> {
+        let context = &mut self.context;
+        let wanted = requested.map(|requested| {
+            let team = |club: &RequestedClub| match club {
+                RequestedClub::FotMob(id) => context.identity.pes_for_fotmob(*id),
+                RequestedClub::Save { team, .. } => Some(*team),
+            };
+            requested.iter().filter_map(team).collect::<BTreeSet<u32>>()
+        });
+        let extra_ids: Vec<i64> = requested
+            .into_iter()
+            .flatten()
+            .filter_map(|club| match club {
+                RequestedClub::FotMob(id) => Some(*id),
+                RequestedClub::Save { .. } => None,
+            })
+            .collect();
+        let evidence = context
+            .identity
+            .prepare_rosters(&context.rosters, &context.player_names);
+        let facts = SaveFacts {
+            countries: &context.countries,
+            divisions: self.prepared.edit.league_divisions(),
+            evidence: &evidence,
+        };
+        let settled = clubs::settle(
+            &mut context.identity,
+            &facts,
+            wanted.as_ref(),
+            &extra_ids,
+            pages,
+        )?;
+        for line in settled.lines(context.identity.save_clubs()) {
+            pages.reporter.say(Stage::Fetching, line);
+        }
+        context.matcher.set_team_aliases(context.identity.aliases());
+        Ok(())
     }
 
     /// `--club` values: FotMob ids or names of save clubs.
-    fn resolve_club_filter(&self, text: &str) -> Result<Vec<i64>, UpdateError> {
-        let mut ids: Vec<i64> = Vec::new();
+    fn requested_clubs(&self, text: &str) -> Result<Vec<RequestedClub>, UpdateError> {
+        let identity = &self.context.identity;
+        let mut requested: Vec<RequestedClub> = Vec::new();
         let mut unresolved: Vec<&str> = Vec::new();
         for club in text
             .split(',')
@@ -518,40 +613,59 @@ impl Run {
         {
             if !club.is_empty() && club.chars().all(|c| c.is_ascii_digit()) {
                 match club.parse::<i64>() {
-                    Ok(id) => ids.push(id),
+                    Ok(id) => requested.push(RequestedClub::FotMob(id)),
                     Err(_) => unresolved.push(club),
                 }
                 continue;
             }
-            let fotmob = match self.context.identity.resolve_name(club) {
-                NameResolution::Team(team) => self.context.identity.fotmob_for_pes(team),
-                _ => None,
-            };
-            match fotmob {
-                Some(id) => ids.push(id),
+            let team =
+                identity
+                    .save_club_named(club)
+                    .or_else(|| match identity.resolve_name(club) {
+                        NameResolution::Team(team) => Some(team),
+                        _ => None,
+                    });
+            match team {
+                Some(team) => requested.push(RequestedClub::Save {
+                    name: club.to_owned(),
+                    team,
+                }),
                 None => unresolved.push(club),
             }
         }
-        if !unresolved.is_empty() {
-            return Err(failure(
-                ErrorCode::FetchFailed,
-                Stage::Fetching,
-                format!(
-                    "Could not resolve requested clubs to FotMob IDs for this save: {} (use the FotMob team ID instead)",
-                    unresolved.join(", ")
-                ),
-            ));
+        if unresolved.is_empty() {
+            Ok(requested)
+        } else {
+            Err(unresolved_clubs(&unresolved))
         }
-        let mut seen = HashSet::new();
-        ids.retain(|id| seen.insert(*id));
-        Ok(ids)
+    }
+
+    /// The FotMob ids of the clubs asked for.
+    fn fotmob_ids(&self, requested: &[RequestedClub]) -> Result<Vec<i64>, UpdateError> {
+        let mut ids: Vec<i64> = Vec::new();
+        let mut unresolved: Vec<&str> = Vec::new();
+        for club in requested {
+            let id = match club {
+                RequestedClub::FotMob(id) => Some(*id),
+                RequestedClub::Save { team, .. } => self.context.identity.fotmob_for_pes(*team),
+            };
+            match (id, club) {
+                (Some(id), _) if !ids.contains(&id) => ids.push(id),
+                (None, RequestedClub::Save { name, .. }) => unresolved.push(name),
+                _ => {}
+            }
+        }
+        if unresolved.is_empty() {
+            Ok(ids)
+        } else {
+            Err(unresolved_clubs(&unresolved))
+        }
     }
 
     /// The save's own history decides where an automatic scrape starts.
     fn save_since_date(&self, paths: &StatePaths, today: NaiveDate) -> NaiveDate {
         let scope = &self.prepared.scope;
-        let applied =
-            window::applied_times(&TransferLog::new(paths.transfer_log()).read(Some(scope), false));
+        let applied = window::applied_times(&self.log);
         let skipped_path = paths
             .reports_dir(scope)
             .join(report::SKIPPED_TRANSFERS_FILENAME);
@@ -564,53 +678,20 @@ impl Run {
         window::save_since_date(&applied, &pending, today)
     }
 
-    /// Learn club identities from live squads, then match and plan.
-    #[allow(clippy::too_many_arguments)]
+    /// Match and plan.
     fn plan(
-        &mut self,
+        &self,
         request: &UpdateRequest,
-        paths: &StatePaths,
         services: &Services,
         scraped: &ScrapeResult,
         round_history: &[HistoryEntry],
         reporter: &mut Reporter<'_>,
-        cancel: &CancelToken,
-    ) -> Result<Plan, UpdateError> {
+    ) -> Plan {
         let stage = Stage::Matching;
-        cancel.check(stage)?;
-        let context = &mut self.context;
+        let context = &self.context;
 
-        let evidence = context
-            .identity
-            .prepare_rosters(&context.rosters, &context.player_names);
-        let learned = scraped
-            .squad_snapshots
-            .iter()
-            .filter(|snapshot| snapshot.complete)
-            .filter(|snapshot| {
-                context
-                    .identity
-                    .learn_from_snapshot(snapshot, &evidence)
-                    .is_some()
-            })
-            .count();
-        if learned > 0 {
-            reporter.say(
-                stage,
-                format!("Club identities confirmed from live squads: {learned}"),
-            );
-        }
-        if !request.dry_run
-            && let Err(error) = context.identity.save()
-        {
-            reporter.say(
-                stage,
-                format!("⚠ Could not cache learned club identities: {error}"),
-            );
-        }
-
-        let history: Vec<HistoryEntry> = TransferLog::new(paths.transfer_log())
-            .read(Some(&self.prepared.scope), false)
+        let history: Vec<HistoryEntry> = self
+            .log
             .iter()
             .map(history_entry)
             .chain(round_history.iter().cloned())
@@ -653,8 +734,25 @@ impl Run {
                 ),
             );
         }
-        Ok(plan)
+        plan
     }
+}
+
+/// One club of `--club`.
+enum RequestedClub {
+    FotMob(i64),
+    Save { name: String, team: u32 },
+}
+
+fn unresolved_clubs(names: &[&str]) -> UpdateError {
+    failure(
+        ErrorCode::FetchFailed,
+        Stage::Fetching,
+        format!(
+            "Could not resolve requested clubs to FotMob IDs for this save: {} (use the FotMob team ID instead)",
+            names.join(", ")
+        ),
+    )
 }
 
 fn history_entry(record: &LogRecord) -> HistoryEntry {
@@ -703,15 +801,15 @@ fn public_skipped(rows: &[SkippedRow]) -> Vec<SkippedTransfer> {
         .collect()
 }
 
-/// Drive the async fetch stage from this synchronous call: progress events
-/// are forwarded on the calling thread, and a cancel request aborts in-flight
+/// Drive async fetching from this synchronous call: progress events are
+/// forwarded on the calling thread, and a cancel request aborts in-flight
 /// requests and back-off waits.
-fn run_scrape(
-    plan: &ScrapePlan,
+fn drive<T>(
     services: &Services,
     reporter: &mut Reporter<'_>,
     cancel: &CancelToken,
-) -> Result<Scraped, UpdateError> {
+    fetch: impl AsyncFnOnce(HttpClient, Emit) -> Result<T, UpdateError>,
+) -> Result<T, UpdateError> {
     let stage = Stage::Fetching;
     let internal = |message: String| failure(ErrorCode::Internal, stage, message);
     let http = services.http_client(cancel, stage)?;
@@ -722,8 +820,7 @@ fn run_scrape(
 
     runtime.block_on(async {
         let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
-        let emit = Emit(sender);
-        let work = scrape(&http, plan, cancel, &emit);
+        let work = fetch(http, Emit(sender));
         tokio::pin!(work);
         let result = loop {
             tokio::select! {

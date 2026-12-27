@@ -5,11 +5,11 @@
 //! rounded by [`super::commit::log_records`].
 
 use fl_save::model::TeamData;
-use fl_sources::model::TransferType;
+use fl_sources::model::{Transfer, TransferType};
 use serde_json::{Value, json};
 
-use crate::log::LogRecord;
-use crate::planning::{MatchedTransfer, PlannedCaptainUpdate, RosterAction};
+use crate::log::{LogRecord, MADE_ROOM, MADE_ROOM_FOR};
+use crate::planning::{MatchedTransfer, PlannedCaptainUpdate, RosterAction, Side};
 
 /// Record of one applied roster action (move, signing, release, shirt number).
 pub(crate) fn transfer_entry(
@@ -62,6 +62,45 @@ pub(crate) fn transfer_entry(
         proof_urls: transfer.proof_urls.clone(),
         native_metadata,
         window_neutral: false,
+        follows: None,
+    }
+}
+
+/// Record of a player a full club let go of, to make room for `signing`.
+pub(crate) fn made_room_entry(
+    signing: &MatchedTransfer,
+    signing_name: &str,
+    (player_id, player_name): (u32, String),
+    mut native_metadata: Value,
+    dry_run: bool,
+) -> LogRecord {
+    let mut release = MatchedTransfer::new(Transfer {
+        player_name,
+        from_club: signing.transfer.to_club.clone(),
+        to_club: "Free Agent".to_owned(),
+        ..Transfer::default()
+    });
+    release.player_id = Some(player_id);
+    release.from = signing.to;
+    release.to = Side::Outside;
+    release
+        .matched_from_team
+        .clone_from(&signing.matched_to_team);
+    release.player_confidence = 100.0;
+    release.from_confidence = 100.0;
+    release.to_confidence = 100.0;
+    if let Value::Object(facts) = &mut native_metadata {
+        facts.insert(MADE_ROOM_FOR.to_owned(), json!(signing_name));
+    }
+    LogRecord {
+        transfer_type: MADE_ROOM.to_owned(),
+        ..transfer_entry(
+            &release,
+            RosterAction::Release,
+            None,
+            native_metadata,
+            dry_run,
+        )
     }
 }
 
@@ -106,6 +145,7 @@ pub(crate) fn captain_entry(
         proof_urls: Vec::new(),
         native_metadata: json!({ "previous_captain_player_id": previous_captain }),
         window_neutral: false,
+        follows: None,
     }
 }
 

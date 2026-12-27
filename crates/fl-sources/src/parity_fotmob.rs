@@ -5,7 +5,10 @@
 //! and dumped what the unchanged
 //! Python code produces from them (clock pinned to `meta.json`) into
 //! `expected/*.json`. These tests replay the same cassette through the Rust
-//! code and demand identical results.
+//! code and demand identical results. FotMob has closed the JSON API it was
+//! recorded from, so clubs and leagues are served as the pages that embed the
+//! same data today ([`RecordedPages`]), and source links are compared as
+//! page links.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -22,11 +25,11 @@ use crate::fotmob::cache::TeamPayloadCache;
 use crate::fotmob::parse::{
     extract_squad_snapshot, latest_team_match_page, parse_fotmob_item, payload_team_name,
 };
-use crate::fotmob::{ClubsRequest, FeedRequest, FotmobOptions, FotmobScraper, feed_url};
+use crate::fotmob::{ClubsRequest, FotmobOptions, FotmobScraper};
 use crate::http::{HttpClient, ReplayTransport, Request, RetryPolicy};
 use crate::model::{ScrapeResult, SquadSnapshot, Transfer, merge_transfers};
 use crate::tactics::fetch_tactical_updates;
-use crate::test_support::testdata_path;
+use crate::test_support::{RecordedPages, testdata_path};
 
 fn fixture_dir() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../../testdata/sources_fotmob")
@@ -40,7 +43,7 @@ fn fixtures_absent() -> bool {
 fn expected(name: &str) -> Value {
     let path = fixture_dir().join("expected").join(format!("{name}.json"));
     let text = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
-    serde_json::from_str(&text).unwrap()
+    serde_json::from_str(&RecordedPages::links(&text)).unwrap()
 }
 
 fn meta() -> (DateTime<Utc>, Vec<i64>) {
@@ -60,7 +63,13 @@ fn meta() -> (DateTime<Utc>, Vec<i64>) {
 }
 
 fn client() -> HttpClient {
-    HttpClient::replay(&fixture_dir().join("cassette.jsonl.gz")).unwrap()
+    HttpClient::builder()
+        .transport(Arc::new(RecordedPages::open(
+            &fixture_dir().join("cassette.jsonl.gz"),
+        )))
+        .skip_sleeps(true)
+        .build()
+        .unwrap()
 }
 
 fn scraper(cache_dir: Option<&Path>) -> FotmobScraper {
@@ -91,6 +100,19 @@ fn result_json(result: &ScrapeResult) -> Value {
     })
 }
 
+/// What [`assert_same`] leaves out: what is read since the recording (facts of
+/// squad members, when a deal starts and a loan ends), and the club id FotMob
+/// has for "Free agent", which is no longer kept.
+fn is_expected_difference(key: &str, wanted: &serde_json::Map<String, Value>) -> bool {
+    let is_free_agent = |side: &str| wanted.get(side) == Some(&json!("Free Agent"));
+    match key {
+        "positions" | "country" | "height" | "starts" | "ends" => !wanted.contains_key(key),
+        "from_club_id_fotmob" => is_free_agent("from_club"),
+        "to_club_id_fotmob" => is_free_agent("to_club"),
+        _ => false,
+    }
+}
+
 /// Element-wise comparison with a readable first difference.
 fn assert_same(label: &str, actual: &Value, wanted: &Value) {
     match (actual, wanted) {
@@ -103,6 +125,9 @@ fn assert_same(label: &str, actual: &Value, wanted: &Value) {
         (Value::Object(a), Value::Object(w)) => {
             let keys: std::collections::BTreeSet<_> = a.keys().chain(w.keys()).collect();
             for key in keys {
+                if is_expected_difference(key, w) {
+                    continue;
+                }
                 assert_same(
                     &format!("{label}.{key}"),
                     a.get(key).unwrap_or(&Value::Null),
@@ -115,28 +140,7 @@ fn assert_same(label: &str, actual: &Value, wanted: &Value) {
 }
 
 #[tokio::test]
-async fn feed_matches_expected() {
-    if fixtures_absent() {
-        return;
-    }
-    let (now, _) = meta();
-    let scraper = scraper(None);
-    let auto = scraper
-        .fetch_transfers(&FeedRequest::default(), now)
-        .await
-        .unwrap();
-    assert_same("feed_auto", &result_json(&auto), &expected("feed_auto"));
-    let since = FeedRequest {
-        since: Some(SinceDate::from("2026-10-20")),
-        ..FeedRequest::default()
-    };
-    let recent = scraper.fetch_transfers(&since, now).await.unwrap();
-    assert_same("feed_since", &result_json(&recent), &expected("feed_since"));
-    assert_eq!(recent.transfers.len(), 4, "since filter drops older items");
-}
-
-#[tokio::test]
-async fn every_feed_item_parses_as_expected() {
+async fn every_recorded_item_parses_as_expected() {
     if fixtures_absent() {
         return;
     }
@@ -145,7 +149,9 @@ async fn every_feed_item_parses_as_expected() {
     let client = client();
     let mut index = 0;
     for page in 1..=3 {
-        let request = Request::get(feed_url(page, false));
+        let request = Request::get(format!(
+            "https://www.fotmob.com/api/data/transfers?orderBy=lastModified&page={page}&minFeeCurrency=EUR&popular=false"
+        ));
         let body = client.get_json(&request, &RetryPolicy::NONE).await.unwrap();
         for item in body["transfers"].as_array().unwrap() {
             let actual =
@@ -222,7 +228,7 @@ async fn formation_enrichment_matches_expected() {
             .await
             .unwrap();
         let name = payload_team_name(&data, &team_id.to_string());
-        let snapshot = extract_squad_snapshot(&data, team_id, &name);
+        let snapshot = extract_squad_snapshot(&data, team_id, &name, now.date_naive());
         assert_eq!(
             Value::Bool(snapshot.complete),
             wanted["complete"],

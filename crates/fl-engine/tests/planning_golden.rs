@@ -11,7 +11,7 @@
 
 mod common;
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::io::Read;
 use std::path::Path;
 use std::sync::Arc;
@@ -355,6 +355,7 @@ fn scrape_from(value: &Value) -> ScrapeResult {
         squad_snapshots: list::<SquadSnapshot>(&value["squad_snapshots"]),
         captain_updates: list::<CaptainUpdate>(&value["captain_updates"]),
         tactical_updates: list::<TacticalUpdate>(&value["tactical_updates"]),
+        ..ScrapeResult::default()
     }
 }
 
@@ -513,10 +514,20 @@ fn run_scenario(scenario: &str, scenario_dir: &Path, local_dir: &Path, plan_path
         .into_iter()
         .map(|e| (e.fotmob_id, e.pes_team_id))
         .collect();
-    assert_eq!(
-        rust_bindings, identity_bindings,
-        "{scenario}: club identity bindings"
-    );
+    let ids: BTreeSet<&i64> = rust_bindings
+        .keys()
+        .chain(identity_bindings.keys())
+        .collect();
+    let differing: Vec<_> = ids
+        .into_iter()
+        .map(|id| (id, rust_bindings.get(id), identity_bindings.get(id)))
+        .filter(|(_, rust, golden)| rust != golden)
+        .collect();
+    if !differing.is_empty() {
+        eprintln!("{scenario}: club identity bindings (FotMob id, rust, golden): {differing:?}");
+    }
+    let mut baseline = Baseline::new();
+    assert!(baseline.rewrite || differing.is_empty());
     assert_eq!(
         world.club_ids,
         id_set(&plan["club_ids"]),
@@ -563,11 +574,13 @@ fn run_scenario(scenario: &str, scenario_dir: &Path, local_dir: &Path, plan_path
         history: &history,
         club_identity: Some(&world.identity),
         squad_snapshots: &scrape.squad_snapshots,
+        reports: &scrape.reports,
         player_names: dump_names,
         team_shirt_numbers: Some(&shirt_numbers),
         squad_moves: true,
+        unread_clubs: 0,
+        today: plan["today"].as_str().unwrap().parse().unwrap(),
     });
-    let mut baseline = Baseline::new();
     let rust: Vec<Value> = out.matched.iter().map(match_json).collect();
     let golden: Vec<Value> = expected["matched_before_dedupe"]
         .as_array()
@@ -636,15 +649,22 @@ fn run_scenario(scenario: &str, scenario_dir: &Path, local_dir: &Path, plan_path
         .map(|t| (t.team_id, t.player_ids.to_vec()))
         .collect();
     let allow_overflow = plan["allow_overflow_release"].as_bool().unwrap();
+    let team_names = slots
+        .iter()
+        .filter_map(|(team, _)| Some((*team, world.matcher.team_name(*team)?.to_owned())))
+        .collect();
     let actions = plan_roster_actions(&RosterPlanInput {
         matches: &deduped.kept,
         teams: &slots,
+        team_names: &team_names,
         club_ids: &world.club_ids,
         overflow: &world.edit,
         superseded_loan_sources: &superseded,
         already_applied: &[],
         allow_overflow_release: allow_overflow,
         live_squad_ids: &out.report.live_squad_ids,
+        whereabouts: &out.report.whereabouts,
+        unread_clubs: &HashSet::new(),
     });
     let rust: Vec<Value> = actions.actions.iter().map(action_json).collect();
     let golden: Vec<Value> = expected["roster_actions"]
@@ -806,6 +826,7 @@ fn run_scenario(scenario: &str, scenario_dir: &Path, local_dir: &Path, plan_path
     if baseline.rewrite {
         let mut rewritten = doc.clone();
         rewritten["plan"]["expected"] = Value::Object(baseline.rows);
+        rewritten["plan"]["club_identity"] = rust_bindings.iter().map(|pair| json!(pair)).collect();
         rewritten["plan"]
             .as_object_mut()
             .unwrap()

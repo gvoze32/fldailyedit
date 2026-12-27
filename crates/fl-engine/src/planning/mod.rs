@@ -9,11 +9,13 @@
 //!
 //! Stages: [`history`] replays the transfer log; [`identity`] binds FotMob
 //! players to save players from live squads; [`matching`] binds events to
-//! clubs and players while [`roster_sim`] tracks the simulated rosters;
-//! [`snapshots`] derives moves/releases from live squads; [`roster_actions`]
-//! decides and simulates the mutation per event; [`shirts`] dedupes and
-//! batches shirt numbers; [`gameplan`] resolves formations, tactics, captains
-//! and the clubs whose lineup is re-picked.
+//! clubs and players while [`roster_sim`] tracks the simulated rosters and
+//! [`timing`] tells news from what is still to come; [`snapshots`] derives
+//! moves/releases from live squads, which the [`reports`] of other sources
+//! help to read; [`roster_actions`] decides and simulates the mutation per
+//! event; [`shirts`] dedupes and batches shirt numbers;
+//! [`gameplan`] resolves formations, tactics, captains and the clubs whose
+//! lineup is re-picked.
 
 mod gameplan;
 mod history;
@@ -21,6 +23,7 @@ mod identity;
 mod matching;
 mod order;
 mod ports;
+mod reports;
 mod roster_actions;
 mod roster_sim;
 mod save_adapters;
@@ -28,6 +31,7 @@ mod shirts;
 mod skipped;
 mod snapshots;
 mod teams;
+mod timing;
 mod types;
 
 #[cfg(test)]
@@ -45,28 +49,31 @@ pub use gameplan::{
 };
 pub use history::{History, LoanLedger, replay_history};
 pub use identity::{
-    IdentityMap, MIN_COMPLETE_SQUAD_MEMBERS, Observation, ShirtNumbers, SnapshotIdentities,
-    all_roster_ids, build_fotmob_identity_index, match_snapshot_member,
+    IdentityMap, MIN_SQUAD_MEMBERS, Observation, ShirtNumbers, SquadIdentities, SquadInput,
+    identify_squads,
 };
 pub use matching::{MatchInput, MatchOutput, MatchReport, match_transfers_statefully};
 pub use order::{event_order_key, ordered_indices, sort_events};
 pub use ports::{
     ClubIdentity, OverflowSelector, PlayerHit, PlayerMatcher, PlayerQuery, Resolution,
-    RosterReader, ScoreContext, TeamHit, TeamMatcher,
+    RosterReader, TeamHit, TeamMatcher,
 };
+pub use reports::{Report, Reports};
 pub use roster_actions::{
     RosterPlanInput, RosterPlanOutput, build_already_applied, build_superseded_loan_sources,
     decide_roster_action, plan_roster_actions,
 };
 pub use roster_sim::{RosterSim, SlotMode};
 pub use shirts::{
-    DroppedShirt, ShirtDedupe, ShirtStatus, dedupe_shirt_number_matches, plan_shirt_batch,
+    DroppedShirt, ShirtDedupe, ShirtStatus, dedupe_shirt_number_matches, free_wanted_numbers,
+    plan_shirt_batch,
 };
 pub use skipped::{SkippedTransfer, is_retryable_reason, pending_skipped, sort_skipped};
 pub use snapshots::{CoverageSet, SnapshotCoverage};
 pub use teams::{
     SaveClubs, TeamResolution, fotmob_team_map, match_transfer_team, resolve_snapshot_club,
 };
+pub use timing::ARRIVAL_GRACE_DAYS;
 pub use types::{
     HistoryEntry, MatchSkip, MatchedTransfer, PlannedRosterAction, RosterAction, RosterMap, Side,
 };
@@ -87,7 +94,7 @@ pub struct PlanInput<'a> {
     pub allow_overflow_release: bool,
     /// Today in UTC; separates future-dated pending events from stale ones.
     pub today: NaiveDate,
-    /// Derive moves and releases from complete live squads.
+    /// Derive moves and releases from live squads.
     pub squad_moves: bool,
 }
 
@@ -120,7 +127,7 @@ pub struct Plan {
     pub fotmob_player_ids: HashMap<i64, u32>,
     /// FotMob club id → save team id.
     pub fotmob_team_map: HashMap<i64, u32>,
-    /// Each save club's complete live squad.
+    /// Each save club's live squad.
     pub live_squad_ids: HashMap<u32, HashSet<u32>>,
     /// Formations per club, in first-seen order.
     pub formations: Vec<(u32, String)>,
@@ -161,6 +168,18 @@ pub fn plan_transfers(input: &PlanInput<'_>) -> Plan {
         })
         .collect();
 
+    let fotmob_team_map = input.club_identity.map(fotmob_team_map).unwrap_or_default();
+    let unread: Vec<i64> = scrape
+        .unread_clubs
+        .iter()
+        .filter(|club| club.exists)
+        .map(|club| club.team_id_fotmob)
+        .collect();
+    let unread_teams: HashSet<u32> = unread
+        .iter()
+        .filter_map(|id| fotmob_team_map.get(id).copied())
+        .collect();
+
     let matched_out = match_transfers_statefully(&MatchInput {
         transfers: &events,
         matcher: input.matcher,
@@ -170,9 +189,12 @@ pub fn plan_transfers(input: &PlanInput<'_>) -> Plan {
         history: input.history,
         club_identity: input.club_identity,
         squad_snapshots: &scrape.squad_snapshots,
+        reports: &scrape.reports,
         player_names: input.player_names,
         team_shirt_numbers: Some(&shirt_numbers),
         squad_moves: input.squad_moves,
+        unread_clubs: unread.len(),
+        today: input.today,
     });
     let MatchOutput { matched, report } = matched_out;
 
@@ -184,16 +206,29 @@ pub fn plan_transfers(input: &PlanInput<'_>) -> Plan {
         .iter()
         .map(|team| (team.team_id, team.player_ids.to_vec()))
         .collect();
-    let actions = plan_roster_actions(&RosterPlanInput {
+    let team_names: HashMap<u32, String> = slots
+        .iter()
+        .map(|(team, _)| (*team, input.matcher.team_name(*team).to_owned()))
+        .filter(|(_, name)| !name.is_empty())
+        .collect();
+    let mut actions = plan_roster_actions(&RosterPlanInput {
         matches: &deduped.kept,
         teams: &slots,
+        team_names: &team_names,
         club_ids: input.club_ids,
         overflow: input.overflow,
         superseded_loan_sources: &superseded,
         already_applied: &already_applied,
         allow_overflow_release: input.allow_overflow_release,
         live_squad_ids: &report.live_squad_ids,
+        whereabouts: &report.whereabouts,
+        unread_clubs: &unread_teams,
     });
+    actions.actions.extend(free_wanted_numbers(
+        &actions.actions,
+        &shirt_numbers,
+        input.player_names,
+    ));
 
     let non_shirt = || deduped.kept.iter().filter(|item| !item.is_shirt_update());
     let fully_matched: Vec<MatchedTransfer> = deduped
@@ -216,7 +251,6 @@ pub fn plan_transfers(input: &PlanInput<'_>) -> Plan {
         duplicate_shirt_dropped: deduped.discarded,
     };
 
-    let fotmob_team_map = input.club_identity.map(fotmob_team_map).unwrap_or_default();
     let formations =
         plan_gameplan_formations(&scrape.squad_snapshots, input.club_ids, &fotmob_team_map);
     let tactics = if scrape.tactical_updates.is_empty() {

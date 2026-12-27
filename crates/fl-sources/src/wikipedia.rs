@@ -12,7 +12,7 @@ use chrono::{Datelike, NaiveDate};
 use regex::{Captures, Regex};
 use serde_json::Value;
 
-use crate::dates::{SinceDate, Window, parse_iso_date};
+use crate::dates::{SinceDate, Window, get_transfer_window_range, parse_iso_date};
 use crate::http::{HttpClient, Request, RetryPolicy};
 use crate::model::{Transfer, TransferType, VerificationStatus};
 use crate::supplemental::{
@@ -43,13 +43,16 @@ static A_LEAGUE_TEMPLATE: LazyLock<Regex> =
     LazyLock::new(|| compile(r"(?is)\{\{\s*A-League team\s*\|\s*([^|{}]+)(?:\|[^{}]*)?\}\}"));
 static EXPANSION_MARKER: LazyLock<Regex> = LazyLock::new(|| compile(r"@@FLDE(\d+)@@"));
 static COMMENT: LazyLock<Regex> = LazyLock::new(|| compile(r"(?is)<!--.*?-->"));
+static PAGE_WINDOW: LazyLock<Regex> =
+    LazyLock::new(|| compile(r"(summer|winter)_(\d{4})(%E2%80%93\d\d)?$"));
 static REF_BLOCK: LazyLock<Regex> = LazyLock::new(|| compile(r"(?is)<ref\b[^>]*>.*?</ref\s*>"));
 static REF_SELF_CLOSING: LazyLock<Regex> = LazyLock::new(|| compile(r"(?is)<ref\b[^>]*/\s*>"));
 static DTS: LazyLock<Regex> = LazyLock::new(|| compile(r"(?is)\{\{\s*dts\s*\|([^{}]*)\}\}"));
 static SORTNAME: LazyLock<Regex> =
     LazyLock::new(|| compile(r"(?is)\{\{\s*sortname\s*\|\s*([^|{}]+)\|\s*([^|{}]+)(?:\|.*?)?\}\}"));
-static FLAG: LazyLock<Regex> =
-    LazyLock::new(|| compile(r"(?is)\{\{\s*flag(?:g|icon)?\b.*?\}\}\s*"));
+static FLAG: LazyLock<Regex> = LazyLock::new(|| {
+    compile(r"(?is)\{\{\s*(?:#invoke:\s*)?(?:flag(?:g|s|icon)?|fba?icon)\b.*?\}\}\s*")
+});
 static NTSH: LazyLock<Regex> = LazyLock::new(|| compile(r"(?is)\{\{\s*ntsh\s*\|.*?\}\}"));
 static PIPED_LINK: LazyLock<Regex> = LazyLock::new(|| compile(r"\[\[([^\]|]+)\|([^\]]+)\]\]"));
 static PLAIN_LINK: LazyLock<Regex> = LazyLock::new(|| compile(r"\[\[([^\]]+)\]\]"));
@@ -65,11 +68,16 @@ static CELL_ATTRIBUTES: LazyLock<Regex> = LazyLock::new(|| {
     compile(r"(?is)^(?:(?:rowspan|colspan|style|class|data-sort-value)\s*=.+?)\|(.*)$")
 });
 static WIKI_TABLE: LazyLock<Regex> = LazyLock::new(|| compile(r"(?ms)^\{\|.*?^\|\}"));
-static HEADING: LazyLock<Regex> = LazyLock::new(|| compile(r"^===\s*(.*?)\s*===$"));
+static HEADING: LazyLock<Regex> = LazyLock::new(|| compile(r"^===+\s*(.*?)\s*=+==$"));
 static ROUTE_FROM: LazyLock<Regex> = LazyLock::new(|| compile(r"(?i)\bfrom\s+(.+)"));
 static ROUTE_TO: LazyLock<Regex> = LazyLock::new(|| compile(r"(?i)\bto\s+(.+)"));
-static ROUTE_TAIL: LazyLock<Regex> =
-    LazyLock::new(|| compile(r"(?i),\s*(?:previously|after|following)\b"));
+/// Where he had been before, or went later on.
+static ASIDE: LazyLock<Regex> =
+    LazyLock::new(|| compile(r"(?i),\s*(?:previously|after|following|later)\b.*$"));
+/// `was on loan to A, now sold to B`.
+static LOAN_BEFORE: LazyLock<Regex> =
+    LazyLock::new(|| compile(r"(?i)^was (on loan\b.*?),\s*(?:now|then)\s+(.+)$"));
+static CHANGED_HANDS: LazyLock<Regex> = LazyLock::new(|| compile(r"(?i)^(?:sold|bought)\b"));
 static PROOF_URL_CASELESS: LazyLock<Regex> =
     LazyLock::new(|| compile(r"(?i)\burl\s*=\s*(https?://[^|}\s]+)"));
 static PROOF_URL: LazyLock<Regex> = LazyLock::new(|| compile(r"\burl\s*=\s*(https?://[^|}\s]+)"));
@@ -348,6 +356,21 @@ fn template_body<'a>(value: &'a str, pattern: &Regex) -> Option<&'a str> {
     None
 }
 
+/// The other club of a club list's remark, and the words that say what kind of
+/// move it was. The latest move counts: `was on loan to A, now sold to B` is a
+/// sale to B, and `to A, previously on loan at B` no loan.
+fn club_list_route(remark: &str, route: &Regex) -> Option<(String, String)> {
+    let remark = ASIDE.replace(remark, "");
+    let club = |text: &str| Some(route.captures(text)?[1].trim().to_owned());
+    let Some(before) = LOAN_BEFORE.captures(&remark) else {
+        return Some((club(&remark)?, remark.into_owned()));
+    };
+    let (loan, now) = (&before[1], &before[2]);
+    // `now sold`: to the club he was on loan at.
+    let same_club = || club(loan).filter(|_| CHANGED_HANDS.is_match(now));
+    Some((club(now).or_else(same_club)?, now.to_owned()))
+}
+
 /// Undated per-club In/Out lists as corroboration-only routes.
 fn parse_club_lists(wikitext: &str, source_url: &str) -> Vec<Transfer> {
     let mut parsed = Vec::new();
@@ -393,24 +416,14 @@ fn parse_club_lists(wikitext: &str, source_url: &str) -> Vec<Transfer> {
         } else {
             &ROUTE_TO
         };
-        let Some(route) = route_pattern.captures(&other) else {
+        let Some((other_club, change)) = club_list_route(&other, route_pattern) else {
             continue;
         };
-        if player.is_empty() {
-            continue;
-        }
-        let route = &route[1];
-        let other_club = match ROUTE_TAIL.find(route) {
-            Some(tail) => &route[..tail.start()],
-            None => route,
-        }
-        .trim()
-        .to_owned();
-        if other_club.is_empty() || other_club == club {
+        if player.is_empty() || other_club.is_empty() || other_club == club {
             continue;
         }
 
-        let lowered = fl_text::casefold(&other);
+        let lowered = fl_text::casefold(&change);
         let (kind, is_loan) = if lowered.contains("loan return") {
             (TransferType::EndOfLoan, false)
         } else if lowered.contains("loan") {
@@ -467,6 +480,24 @@ fn substitute_a_league_teams(wikitext: &str, team_names: &HashMap<String, String
                 .unwrap_or_else(|| found[0].to_owned())
         })
         .into_owned()
+}
+
+/// The transfer window that a seasonal page covers, from its address. The rows
+/// of its club lists have no date of their own.
+pub fn window_of_page(url: &str) -> Option<(NaiveDate, NaiveDate)> {
+    let found = PAGE_WINDOW.captures(url)?;
+    let year: i32 = found[2].parse().ok()?;
+    // Winter 2025–26 is the one of 2026.
+    let is_named_after_two = found.get(3).is_some();
+    let (window, day) = match &found[1] {
+        "winter" => (
+            Window::Winter,
+            NaiveDate::from_ymd_opt(year + i32::from(is_named_after_two), 1, 1)?,
+        ),
+        _ => (Window::Summer, NaiveDate::from_ymd_opt(year, 6, 1)?),
+    };
+    let (first, last) = get_transfer_window_range(window, day);
+    Some((first, last?))
 }
 
 /// Parse dated table events and undated club-list corroborators from one
@@ -842,6 +873,7 @@ pub async fn fetch_wikipedia_transfers(
 
     let mut a_league_names: HashMap<String, String> = HashMap::new();
     let mut category_payloads = Vec::new();
+    let mut failure = None;
     for category in category_candidates(today, since, window) {
         let params = [
             ("list", "categorymembers".to_owned()),
@@ -852,7 +884,10 @@ pub async fn fetch_wikipedia_transfers(
         match query_all(client, &params).await {
             Ok(payloads) => category_payloads.extend(payloads),
             Err(error) if error.is_cancelled() => return Err(error),
-            Err(error) => tracing::warn!(%category, %error, "Wikipedia category unavailable"),
+            Err(error) => {
+                tracing::warn!(%category, %error, "Wikipedia category unavailable");
+                failure = Some(error);
+            }
         }
     }
 
@@ -873,6 +908,7 @@ pub async fn fetch_wikipedia_transfers(
             Err(error) if error.is_cancelled() => return Err(error),
             Err(error) => {
                 tracing::warn!(pages = titles.len(), %error, "Wikipedia bulk transfer fetch unavailable");
+                failure = Some(error);
                 continue;
             }
         };
@@ -901,12 +937,125 @@ pub async fn fetch_wikipedia_transfers(
         pages = page_titles.len(),
         "Wikipedia effective transfers"
     );
-    Ok(transfers)
+    match failure {
+        Some(error) if transfers.is_empty() => Err(error),
+        _ => Ok(transfers),
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `(player, from, to, kind)` of every route in `wikitext`.
+    fn routes(wikitext: &str) -> Vec<(String, String, String, TransferType)> {
+        parse_wikipedia_transfer_wikitext(wikitext, "List", None, None, &HashMap::new())
+            .into_iter()
+            .map(|t| (t.player_name, t.from_club, t.to_club, t.transfer_type))
+            .collect()
+    }
+
+    /// The route and kind of one remark in the list of a club called `Here`.
+    fn remark(direction: &str, text: &str) -> Option<(String, String, TransferType)> {
+        let list =
+            format!("===Here===\n'''{direction}:'''\n{{{{fs player|name=A B|other={text}}}}}\n");
+        let (_, from, to, kind) = routes(&list).into_iter().next()?;
+        Some((from, to, kind))
+    }
+
+    #[test]
+    fn a_remark_says_where_he_goes_now() {
+        use TransferType::{EndOfLoan, Loan, Transfer};
+        for (direction, text, from, to, kind) in [
+            ("Out", "on loan to [[A F.C.|A]]", "Here", "A", Loan),
+            (
+                "Out",
+                "to [[A]], previously on loan at [[B]]",
+                "Here",
+                "A",
+                Transfer,
+            ),
+            (
+                "In",
+                "from [[A]], previously on loan",
+                "A",
+                "Here",
+                Transfer,
+            ),
+            (
+                "Out",
+                "loan return to [[A]], later loaned to [[B]]",
+                "Here",
+                "A",
+                EndOfLoan,
+            ),
+            (
+                "Out",
+                "was on loan to [[A]], now sold to [[B]]",
+                "Here",
+                "B",
+                Transfer,
+            ),
+            (
+                "Out",
+                "was on loan to [[A]], now loaned to [[B]]",
+                "Here",
+                "B",
+                Loan,
+            ),
+            (
+                "Out",
+                "was on loan to [[A]], now sold",
+                "Here",
+                "A",
+                Transfer,
+            ),
+            (
+                "In",
+                "was on loan from [[A]], now bought",
+                "A",
+                "Here",
+                Transfer,
+            ),
+        ] {
+            let expected = (from.to_owned(), to.to_owned(), kind);
+            assert_eq!(remark(direction, text), Some(expected), "{text}");
+        }
+        for text in [
+            "was on loan to [[A]], then released",
+            "released, previously on loan to [[A]]",
+            "end of contract",
+        ] {
+            assert_eq!(remark("Out", text), None, "{text}");
+        }
+    }
+
+    #[test]
+    fn a_flag_is_no_part_of_a_clubs_name() {
+        for flag in [
+            "{{flagicon|NED}}",
+            "{{flags|NED}}",
+            "{{fbicon|NED}}",
+            "{{fbaicon|NED}}",
+            "{{#invoke:flagg|main|us|Netherlands}}",
+            "{{#invoke:flag|icon|NED}}",
+        ] {
+            let found = remark("In", &format!("from {flag} [[FC Twente|Twente]]"));
+            assert_eq!(found.expect(flag).0, "Twente", "{flag}");
+        }
+    }
+
+    #[test]
+    fn a_club_may_be_a_section_of_its_league() {
+        let list = "===First division===\n====Anderlecht====\n'''In:'''\n\
+                    {{fs player|name=A B|other=from [[Genk]]}}\n\
+                    ====Genk====\n'''Out:'''\n{{fs player|name=A B|other=to [[Anderlecht]]}}\n";
+        let route = |player: &str| {
+            let (from, to) = ("Genk".to_owned(), "Anderlecht".to_owned());
+            (player.to_owned(), from, to, TransferType::Transfer)
+        };
+        assert_eq!(routes(list), [route("A B"), route("A B")]);
+    }
 
     #[test]
     fn retry_after_reads_seconds_and_http_dates() {
@@ -936,6 +1085,26 @@ mod tests {
             page_url("List (x)/y"),
             "https://en.wikipedia.org/wiki/List_%28x%29/y"
         );
+    }
+
+    #[test]
+    fn a_page_tells_its_window() {
+        let window = |title: &str| {
+            let window = window_of_page(&page_url(title));
+            window.map(|(first, last)| (first.to_string(), last.to_string()))
+        };
+        let days = |first: &str, last: &str| Some((first.to_owned(), last.to_owned()));
+        assert_eq!(
+            window("List of English football transfers summer 2026"),
+            days("2026-06-01", "2026-09-30")
+        );
+        for title in [
+            "List of English football transfers winter 2025\u{2013}26",
+            "List of Brazilian football transfers winter 2026",
+        ] {
+            assert_eq!(window(title), days("2026-01-01", "2026-02-28"), "{title}");
+        }
+        assert_eq!(window("List of Major League Soccer transfers 2026"), None);
     }
 
     #[test]

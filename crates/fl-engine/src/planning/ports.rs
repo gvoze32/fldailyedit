@@ -46,7 +46,8 @@ impl PlayerHit {
 }
 
 pub use crate::club_identity::NameResolution as Resolution;
-pub use crate::matcher::{PlayerQuery, PlayerRecord, ScoreContext};
+pub use crate::matcher::PlayerQuery;
+use crate::matcher::{KnownNames, PlayerFacts, Words};
 
 /// Club-name matching against the save's playable clubs.
 pub trait TeamMatcher {
@@ -57,30 +58,12 @@ pub trait TeamMatcher {
     fn team_name(&self, team_id: u32) -> &str;
 }
 
-/// Player matching and the metadata probes snapshot identity resolution uses.
+/// Player matching, and what the save knows of each player.
 pub trait PlayerMatcher: TeamMatcher {
     fn match_player(&self, name: &str, query: &PlayerQuery<'_>) -> PlayerHit;
 
-    /// Catalog `(name, id)` records whose folded name equals `folded_name`.
-    fn exact_player_candidates(&self, _folded_name: &str) -> &[PlayerRecord] {
-        &[]
-    }
-
-    fn is_player_age_compatible(&self, _player_id: u32, _age: u32) -> bool {
-        true
-    }
-
     fn is_player_metadata_compatible(&self, _player_id: u32, _position: &str, _age: u32) -> bool {
         true
-    }
-
-    fn score_player(
-        &self,
-        _query_norm: &str,
-        _candidate_norm: &str,
-        _ctx: &ScoreContext<'_>,
-    ) -> f64 {
-        0.0
     }
 
     /// `(folded, display)` names of a player.
@@ -88,9 +71,24 @@ pub trait PlayerMatcher: TeamMatcher {
         &[]
     }
 
-    /// Registered position label; empty when unknown.
-    fn player_position(&self, _player_id: u32) -> &str {
-        ""
+    /// Everything the game calls a player, word by word.
+    fn known_names(&self, _player_id: u32) -> Option<&KnownNames> {
+        None
+    }
+
+    /// The players with this folded word in a full name.
+    fn players_with_word(&self, _word: &str) -> &[u32] {
+        &[]
+    }
+
+    /// The players with a full name of exactly these words, in any order.
+    fn players_with_words(&self, _words: &Words) -> &[u32] {
+        &[]
+    }
+
+    /// What the game knows of a player besides the names.
+    fn player_facts(&self, _player_id: u32) -> PlayerFacts<'_> {
+        PlayerFacts::default()
     }
 }
 
@@ -101,6 +99,55 @@ pub trait ClubIdentity {
     fn resolve_name(&self, name: &str) -> Resolution;
     /// `(fotmob_id, save team id)` bindings.
     fn bindings(&self) -> Vec<(i64, u32)>;
+
+    /// The two are known to be different clubs.
+    fn is_denied(&self, _fotmob_id: i64, _team_id: u32) -> bool {
+        false
+    }
+
+    /// A FotMob club that is certainly none of the save's, though its `name`
+    /// resembles one of theirs.
+    fn is_outside(&self, _fotmob_id: i64, _name: &str) -> bool {
+        false
+    }
+
+    /// Whether a source may mean the save club by `name`, which it may know by
+    /// FotMob id too.
+    fn may_be(&self, _name: &str, _fotmob_id: Option<i64>, _team_id: u32) -> bool {
+        true
+    }
+
+    /// Too many clubs have this word in their names to tell one from another.
+    fn is_common_word(&self, _word: &str) -> bool {
+        false
+    }
+
+    /// The save club a source means by `name`, which it may know by FotMob id
+    /// too. A name that leads to a save club known to be another FotMob club
+    /// is a different club of that name (`Rangers` in Chile).
+    fn resolve_club(&self, name: &str, fotmob_id: Option<i64>) -> Resolution {
+        let fotmob_id = fotmob_id.filter(|&id| id > 0);
+        if let Some(team) = fotmob_id.and_then(|id| self.pes_for_fotmob(id)) {
+            return Resolution::Team(team);
+        }
+        let verdict = self.resolve_name(name);
+        let Some(id) = fotmob_id else {
+            return verdict;
+        };
+        let is_unsure = match verdict {
+            Resolution::Team(team) => {
+                self.is_denied(id, team)
+                    || self.fotmob_for_pes(team).is_some_and(|bound| bound != id)
+            }
+            Resolution::Unresolved => true,
+            Resolution::Outside => false,
+        };
+        match is_unsure {
+            true if self.is_outside(id, name) => Resolution::Outside,
+            true => Resolution::Unresolved,
+            false => verdict,
+        }
+    }
 }
 
 /// Chooses the player a full club releases for an incoming signing.

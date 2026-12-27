@@ -460,9 +460,10 @@ fn roster_plan_second_overflow_keeps_live_roles_of_remaining_players() {
     );
 }
 
+// The arrival waits for the release instead of dropping the player itself.
 // py: test_roster_plan_overflow_prefers_player_released_later_in_plan
 #[test]
-fn roster_plan_overflow_prefers_player_released_later_in_plan() {
+fn an_arrival_at_a_full_club_waits_for_a_later_release() {
     let (source, destination) = (30, 10);
     let rosters = [
         team(source, &with(&[501], 2001..2019)),
@@ -485,7 +486,7 @@ fn roster_plan_overflow_prefers_player_released_later_in_plan() {
 
     assert_eq!(
         overflows(&output),
-        vec![(RosterAction::Move, Some(1005)), (RosterAction::Noop, None)]
+        vec![(RosterAction::Release, None), (RosterAction::Move, None)]
     );
 }
 
@@ -654,7 +655,7 @@ fn plan_reconciles_stale_source_from_destination_live_squad() {
         ),
         (RosterAction::Skip, "current_club_mismatch")
     );
-    assert!(blocked.actions[0].detail.contains("club 30"));
+    assert!(blocked.actions[0].detail.contains("Club 30 (30)"));
     let reasons: Vec<&str> = blocked
         .skipped
         .iter()

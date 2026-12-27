@@ -367,6 +367,16 @@ async fn fetch_text(client: &HttpClient, url: String) -> Result<String, SourceEr
     Ok(response.text())
 }
 
+/// The reader's answer for a page the site would not show it: its own header
+/// lines and nothing below them.
+fn is_blank(markdown: &str) -> bool {
+    markdown
+        .split_once("Markdown Content:")
+        .map_or(markdown, |(_, content)| content)
+        .trim()
+        .is_empty()
+}
+
 /// Result of walking one page through the reader candidates.
 enum PageOutcome {
     Rows(Vec<Transfer>),
@@ -382,6 +392,7 @@ async fn fetch_page(client: &HttpClient, page: usize) -> PageOutcome {
     let mut fetched = false;
     let mut last_error = None;
     for attempt in 0..attempts {
+        let mut blank = true;
         let mut candidates = vec![
             (source_url.clone(), reader_url(&source_url)),
             (source_url.clone(), fresh_reader_url(&source_url)),
@@ -392,9 +403,13 @@ async fn fetch_page(client: &HttpClient, page: usize) -> PageOutcome {
         }
         for (candidate_source, candidate_reader) in candidates {
             match fetch_text(client, candidate_reader).await {
-                Err(error) => last_error = Some(error),
+                Err(error) => {
+                    blank = false;
+                    last_error = Some(error);
+                }
                 Ok(markdown) => {
                     fetched = true;
+                    blank &= is_blank(&markdown);
                     let batch =
                         parse_transfermarkt_markdown(&markdown, &candidate_source, None, None);
                     if !batch.is_empty() {
@@ -408,6 +423,11 @@ async fn fetch_page(client: &HttpClient, page: usize) -> PageOutcome {
                     }
                 }
             }
+        }
+        if blank {
+            // Every address gave the reader an empty page: the site keeps it
+            // out, and asking again only costs another minute.
+            break;
         }
         if attempt + 1 < attempts {
             tracing::info!(
@@ -425,8 +445,9 @@ async fn fetch_page(client: &HttpClient, page: usize) -> PageOutcome {
 /// Read pages until the lower-bound boundary, a repeated page, or the page
 /// limit, returning verified dated transfers inside the resolved date range.
 ///
-/// Errors only when the very first page cannot be fetched at all; later
-/// failures end the scan with what was collected.
+/// Errors when the very first page cannot be fetched or shows no transfers
+/// (the live list is never empty); later failures end the scan with what was
+/// collected.
 pub async fn fetch_transfermarkt_transfers(
     client: &HttpClient,
     request: &TransfermarktRequest,
@@ -450,6 +471,11 @@ pub async fn fetch_transfermarkt_transfers(
                 tracing::warn!(page, unique_pages, found = transfers.len(), %error,
                     "Transfermarkt scan incomplete: page unavailable");
                 break;
+            }
+            PageOutcome::Empty if page == 1 => {
+                return Err(SourceError::Unavailable(
+                    "the latest transfers page came back without any transfers".into(),
+                ));
             }
             PageOutcome::Empty => {
                 tracing::warn!(page, "Transfermarkt page returned no parseable dated rows");

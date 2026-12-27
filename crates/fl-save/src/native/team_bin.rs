@@ -7,6 +7,8 @@ use std::collections::HashMap;
 
 pub const RECORD_SIZE: usize = 1532;
 const TEAM_KEY_OFFSET: usize = 0x08;
+/// Country id: the 9 bits above the lowest 2 of this halfword.
+const COUNTRY_OFFSET: usize = 0x46;
 const NAME_OFFSET: usize = 0x170;
 const NAME_SIZE: usize = 70;
 const ABBREVIATION_OFFSET: usize = 0x372;
@@ -17,6 +19,8 @@ pub struct TeamBinRecord {
     pub team_key: u32,
     pub name: String,
     pub abbreviation: String,
+    /// The game's id of the team's country (204 is England).
+    pub country: u16,
 }
 
 /// Lookup index keyed by team key (first-appearance order, repeats replace in place).
@@ -48,6 +52,9 @@ impl TeamBinDatabase {
                 team_key,
                 name,
                 abbreviation: read_text(record, ABBREVIATION_OFFSET, ABBREVIATION_SIZE),
+                country: (u16::from_le_bytes([record[COUNTRY_OFFSET], record[COUNTRY_OFFSET + 1]])
+                    >> 2)
+                    & 0x1FF,
             };
             match database.by_key.get(&team_key) {
                 Some(&slot) => database.records[slot] = entry,
@@ -99,13 +106,17 @@ mod tests {
         let mut raw = record(5, "Arsenal", "ARS");
         raw.extend(record(0, "No Key", "NK"));
         raw.extend(record(6, "", "EMP"));
-        raw.extend(record(7, "  Chelsea ", "CHE"));
+        let mut chelsea = record(7, "  Chelsea ", "CHE");
+        // As in the game's file: England, with the neighbouring fields set.
+        chelsea[COUNTRY_OFFSET..][..2].copy_from_slice(&[0x33, 0xFB]);
+        raw.extend(chelsea);
         raw.extend(record(5, "Arsenal FC", "AFC"));
         let database = TeamBinDatabase::from_bytes(&raw).unwrap();
         assert_eq!(database.len(), 2);
         assert_eq!(database.get(5).unwrap().name, "Arsenal FC");
         assert_eq!(database.get(5).unwrap().abbreviation, "AFC");
         assert_eq!(database.get(7).unwrap().name, "Chelsea");
+        assert_eq!(database.get(7).unwrap().country, 204);
         assert!(!database.contains(6) && !database.contains(0));
         let order: Vec<u32> = database.iter().map(|team| team.team_key).collect();
         assert_eq!(order, [5, 7]);

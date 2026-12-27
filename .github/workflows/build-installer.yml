@@ -4,8 +4,8 @@ name: Build & Release
 # cross-compiled with mingw (x86_64-pc-windows-gnu). When the workspace version
 # in Cargo.toml has no matching vX.Y.Z release yet, the .exe is published as that
 # release together with a signed update manifest. The in-app update checker
-# reads the newest release, so bumping `version` in Cargo.toml and pushing to
-# main is all it takes to release.
+# reads the newest release, so to release: write the version's section in
+# CHANGELOG.md, bump `version` in Cargo.toml and push to main.
 #
 # Release assets (vX.Y.Z):
 #   FLDailyEdit.exe         the raw Windows executable users download
@@ -54,6 +54,21 @@ jobs:
           else
             echo "release=false" >> "$GITHUB_OUTPUT"
           fi
+
+      # This version's section of CHANGELOG.md, from its "## vX.Y.Z" heading to
+      # the next "## " heading. Without one there is no release.
+      - name: Release notes
+        run: |
+          awk -v v="## v${{ steps.meta.outputs.version }}" '
+            $0 == v { on = 1; next }
+            on && /^## / { exit }
+            on { print }
+          ' CHANGELOG.md > release-notes.md
+          if [ "${{ steps.meta.outputs.release }}" = "true" ] && ! grep -q '[^[:space:]]' release-notes.md; then
+            echo "::error::CHANGELOG.md has no section for v${{ steps.meta.outputs.version }}"
+            exit 1
+          fi
+          cat release-notes.md
 
       - name: System dependencies
         run: |
@@ -150,6 +165,7 @@ jobs:
             --repo "${{ github.repository }}" \
             --target "$GITHUB_SHA" \
             --title "FL Daily Edit v$version" \
+            --notes-file release-notes.md \
             --generate-notes \
             dist/FLDailyEdit.exe \
             dist/FLDailyEdit.exe.sha256 \

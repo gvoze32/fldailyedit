@@ -1,8 +1,11 @@
 //! Shirt-number observations: dedupe per player and club, and batch
 //! classification so planned swaps can be applied together.
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
+use fl_sources::model::Transfer;
+
+use super::identity::ShirtNumbers;
 use super::ports::RosterReader;
 use super::types::{MatchedTransfer, PlannedRosterAction, RosterAction, Side};
 
@@ -97,6 +100,90 @@ pub fn dedupe_shirt_number_matches(matches: Vec<MatchedTransfer>) -> ShirtDedupe
             }
         }
         result.kept.push(winner);
+    }
+    result
+}
+
+/// A new number for everybody who holds one that `actions` give to another
+/// player of the club, and who gets none himself: the live squad has no number
+/// for him, as he may be in the academy or not listed at all, or it has the
+/// same one for several players.
+///
+/// `numbers` are the save's, before any of the actions.
+pub fn free_wanted_numbers(
+    actions: &[PlannedRosterAction],
+    numbers: &ShirtNumbers,
+    player_names: &HashMap<u32, String>,
+) -> Vec<PlannedRosterAction> {
+    let mut leaving: HashSet<(u32, u32)> = HashSet::new();
+    let mut updates: BTreeMap<u32, Vec<&MatchedTransfer>> = BTreeMap::new();
+    for planned in actions {
+        let (item, action) = (&planned.matched, planned.action);
+        match (action, item.to.team()) {
+            (RosterAction::ShirtUpdate, Some(team)) => updates.entry(team).or_default().push(item),
+            (RosterAction::Move | RosterAction::Release, _) => {
+                leaving.extend(planned.current_team_id.zip(item.player_id));
+            }
+            _ => {}
+        }
+        leaving.extend(item.to.team().zip(planned.overflow_player_id));
+    }
+
+    let mut result = Vec::new();
+    for (team, updates) in updates {
+        let Some(numbers) = numbers.get(&team) else {
+            continue;
+        };
+        let mut wanted: BTreeMap<u32, Vec<&MatchedTransfer>> = BTreeMap::new();
+        for &update in &updates {
+            if let Some(number) = update.transfer.shirt_number {
+                wanted.entry(number).or_default().push(update);
+            }
+        }
+        let gets_his_own = |player: u32| {
+            let mut wearers = wanted
+                .values()
+                .filter(|wearers| wearers.len() == 1)
+                .flatten();
+            wearers.any(|item| item.player_id == Some(player))
+        };
+        let mut taken: HashSet<u32> = numbers.values().chain(wanted.keys()).copied().collect();
+        for (&number, wearers) in &wanted {
+            let [wearer] = wearers[..] else { continue };
+            let mut holders: Vec<u32> = numbers
+                .iter()
+                .filter(|&(&player, &held)| {
+                    held == number && !gets_his_own(player) && !leaving.contains(&(team, player))
+                })
+                .map(|(&player, _)| player)
+                .collect();
+            holders.sort_unstable();
+            for holder in holders {
+                // High numbers: the live squad rarely asks for those later.
+                let Some(free) = (50..=99).chain(1..50).find(|n| !taken.contains(n)) else {
+                    break;
+                };
+                taken.insert(free);
+                let mut update = wearer.clone();
+                let name = player_names.get(&holder).cloned().unwrap_or_default();
+                update.transfer = Transfer {
+                    player_name: name.clone(),
+                    from_club: wearer.transfer.from_club.clone(),
+                    to_club: wearer.transfer.to_club.clone(),
+                    transfer_type: wearer.transfer.transfer_type,
+                    shirt_number: Some(free),
+                    source_urls: wearer.transfer.source_urls.clone(),
+                    ..Transfer::default()
+                };
+                update.player_id = Some(holder);
+                update.matched_player_name = name;
+                result.push(PlannedRosterAction::new(
+                    update,
+                    RosterAction::ShirtUpdate,
+                    Some(team),
+                ));
+            }
+        }
     }
     result
 }

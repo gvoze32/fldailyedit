@@ -71,6 +71,21 @@ fn resolves_unique_trailing_names_and_rejects_ambiguity() {
 }
 
 #[test]
+fn a_compressed_file_is_said_to_be_one() {
+    let entries = [Entry {
+        dir: "common/etc/pesdb",
+        name: "Player.bin",
+        payload: b"CRILAYLA\x10\x00\x00\x00",
+    }];
+    let mut cpk = open(build_cpk(&entries, None, false));
+    let error = cpk.read_file("Player.bin").unwrap_err();
+    assert!(
+        matches!(&error, CpkError::Format(m) if m.contains("CRILAYLA")),
+        "{error}"
+    );
+}
+
+#[test]
 fn duplicate_exact_paths_are_rejected() {
     let entries = vec![
         Entry {

@@ -104,6 +104,12 @@ pub struct App {
     started: bool,
     silent_update_check: bool,
     detect: Detect,
+    /// The game folder found on this PC.
+    detected_game: Option<PathBuf>,
+    /// The save and the game folder are the last session's and were not seen
+    /// to work in this one: they give way to what is found if they are gone.
+    save_is_remembered: bool,
+    game_is_remembered: bool,
 }
 
 /// A callback that repaints the UI once its context is known.
@@ -169,6 +175,9 @@ impl App {
             started: false,
             silent_update_check: services.silent_update_check,
             detect: services.detect,
+            detected_game: None,
+            save_is_remembered: true,
+            game_is_remembered: true,
         }
     }
 
@@ -222,7 +231,11 @@ impl App {
         }
         while let Ok(message) = self.background.try_recv() {
             match message {
-                Background::Detected { saves, game } => self.detected(saves, game),
+                Background::Detected { saves, game } => {
+                    self.setup.detected = saves;
+                    self.detected_game = game;
+                    self.use_detected();
+                }
                 Background::Probed {
                     generation,
                     save,
@@ -231,6 +244,7 @@ impl App {
                     if generation == self.setup.generation {
                         self.setup.save = save;
                         self.setup.game = game;
+                        self.use_detected();
                     }
                 }
             }
@@ -263,24 +277,31 @@ impl App {
         wake_fn(&self.ctx)
     }
 
-    fn detected(&mut self, saves: Vec<SaveCandidate>, game: Option<PathBuf>) {
-        self.setup.detected = saves;
+    /// Fill in what was found on this PC where the last session left nothing
+    /// or something that is gone. A save that is still there stays, whatever
+    /// is wrong with it: the user has to know. Detection and the check of the
+    /// remembered places finish in any order.
+    fn use_detected(&mut self) {
+        let setup = &mut self.setup;
         let mut changed = false;
-        let remembered_gone = matches!(
-            (&self.setup.save, &self.setup.save_path),
-            (SaveStatus::Invalid(_), Some(_))
-        );
-        if (self.setup.save_path.is_none() || remembered_gone)
-            && let Some(first) = self.setup.detected.first()
-        {
-            self.setup.set_save(Some(first.edit_file.clone()));
-            changed = true;
+        if self.save_is_remembered && setup.save != SaveStatus::Checking {
+            let is_gone = matches!(setup.save, SaveStatus::Empty | SaveStatus::Missing(_));
+            let found = setup.detected.first().filter(|_| is_gone);
+            let found = found.map(|first| first.edit_file.clone());
+            self.save_is_remembered = is_gone && found.is_none();
+            if found.is_some() {
+                setup.set_save(found);
+                changed = true;
+            }
         }
-        if self.setup.game_path.is_none()
-            && let Some(game) = game
-        {
-            self.setup.set_game(Some(game));
-            changed = true;
+        if self.game_is_remembered && setup.game != GameStatus::Checking {
+            let is_gone = matches!(setup.game, GameStatus::Empty | GameStatus::Unusable);
+            let found = self.detected_game.clone().filter(|_| is_gone);
+            self.game_is_remembered = is_gone && found.is_none();
+            if found.is_some() {
+                setup.set_game(found);
+                changed = true;
+            }
         }
         if changed {
             self.probe();
@@ -349,26 +370,10 @@ impl App {
                     self.dispatch(Action::GameChosen(path));
                 }
             }
-            Action::SaveChosen(path) => {
-                self.setup.set_save(Some(path));
-                self.probe();
-                self.remember();
-            }
-            Action::SaveCleared => {
-                self.setup.set_save(None);
-                self.probe();
-                self.remember();
-            }
-            Action::GameChosen(path) => {
-                self.setup.set_game(Some(path));
-                self.probe();
-                self.remember();
-            }
-            Action::GameCleared => {
-                self.setup.set_game(None);
-                self.probe();
-                self.remember();
-            }
+            Action::SaveChosen(path) => self.choose_save(Some(path)),
+            Action::SaveCleared => self.choose_save(None),
+            Action::GameChosen(path) => self.choose_game(Some(path)),
+            Action::GameCleared => self.choose_game(None),
             Action::Start { dry_run } => self.start(dry_run),
             Action::Cancel => {
                 if let Some(run) = &self.run {
@@ -438,6 +443,20 @@ impl App {
             Action::CheckForUpdates => self.update.check_now(),
             Action::InstallUpdate => self.update.install(),
         }
+    }
+
+    fn choose_save(&mut self, path: Option<PathBuf>) {
+        self.setup.set_save(path);
+        self.save_is_remembered = false;
+        self.probe();
+        self.remember();
+    }
+
+    fn choose_game(&mut self, path: Option<PathBuf>) {
+        self.setup.set_game(path);
+        self.game_is_remembered = false;
+        self.probe();
+        self.remember();
     }
 
     /// Diagnostics text of the current result (what the button copies).
@@ -644,5 +663,144 @@ impl eframe::App for App {
 
     fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
         self.show(ui);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::scripted::ScriptedEngine;
+    use fl_engine::api::UpdateResult;
+    use fl_engine::locations::SaveFamily;
+    use std::path::Path;
+    use std::sync::atomic::AtomicBool;
+
+    struct NoUpdates;
+
+    impl selfupdate::Backend for NoUpdates {
+        fn check(&self, _: &str) -> fl_update::Result<Option<fl_update::Available>> {
+            Ok(None)
+        }
+        fn download(
+            &self,
+            _: &fl_update::Available,
+            _: &mut dyn FnMut(u64, u64),
+            _: &AtomicBool,
+        ) -> fl_update::Result<fl_update::Staged> {
+            unreachable!("no update is ever offered")
+        }
+        fn replace_and_restart(&self, _: &fl_update::Staged) -> fl_update::Result<()> {
+            unreachable!("no update is ever offered")
+        }
+        fn cleanup_previous(&self) {}
+    }
+
+    const LAST: &str = "/last session";
+    const FOUND: &str = "/found";
+
+    /// An app whose detection and checks only answer when the test says so.
+    struct Desk {
+        app: App,
+        _state: tempfile::TempDir,
+    }
+
+    impl Desk {
+        fn new() -> Self {
+            let state = tempfile::tempdir().unwrap();
+            let mut app = App::new(Services {
+                engine: Arc::new(ScriptedEngine::new(Vec::new(), Ok(UpdateResult::default()))),
+                env: Environment {
+                    state_dir: state.path().into(),
+                },
+                platform: Arc::new(platform::Native),
+                update_backend: Arc::new(NoUpdates),
+                silent_update_check: false,
+                detect: Arc::new(|| (Vec::new(), None)),
+            });
+            app.started = true;
+            app.setup = SetupState::new(Some(LAST.into()), Some(LAST.into()));
+            app.setup.save = SaveStatus::Checking;
+            app.setup.game = GameStatus::Checking;
+            Self { app, _state: state }
+        }
+
+        fn detected(&mut self) {
+            let save = SaveCandidate {
+                edit_file: FOUND.into(),
+                family: SaveFamily::FootballLife26,
+            };
+            self.hear(Background::Detected {
+                saves: vec![save],
+                game: Some(FOUND.into()),
+            });
+        }
+
+        fn checked(&mut self, save: SaveStatus, game: GameStatus) {
+            let generation = self.app.setup.generation;
+            self.hear(Background::Probed {
+                generation,
+                save,
+                game,
+            });
+        }
+
+        fn hear(&mut self, message: Background) {
+            self.app.background_sender.send(message).unwrap();
+            self.app.poll();
+        }
+
+        /// The save and the game folder now chosen.
+        fn chosen(&self) -> (&str, &str) {
+            let text = |path: &Option<PathBuf>| match path.as_deref() {
+                Some(path) if path == Path::new(LAST) => LAST,
+                Some(path) if path == Path::new(FOUND) => FOUND,
+                other => panic!("{other:?}"),
+            };
+            let setup = &self.app.setup;
+            (text(&setup.save_path), text(&setup.game_path))
+        }
+    }
+
+    fn gone() -> SaveStatus {
+        SaveStatus::Missing("gone".into())
+    }
+
+    fn usable() -> GameStatus {
+        GameStatus::Usable {
+            archives: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn only_what_is_gone_gives_way_to_what_was_found() {
+        let damaged = || SaveStatus::Invalid("damaged".into());
+        for (save, game, expected) in [
+            (gone(), GameStatus::Unusable, (FOUND, FOUND)),
+            (gone(), usable(), (FOUND, LAST)),
+            (damaged(), GameStatus::Unusable, (LAST, FOUND)),
+            (damaged(), usable(), (LAST, LAST)),
+        ] {
+            let mut desk = Desk::new();
+            desk.detected();
+            assert_eq!(desk.chosen(), (LAST, LAST), "not checked yet");
+            desk.checked(save.clone(), game.clone());
+            assert_eq!(desk.chosen(), expected);
+
+            let mut desk = Desk::new();
+            desk.checked(save, game);
+            assert_eq!(desk.chosen(), (LAST, LAST), "nothing found yet");
+            desk.detected();
+            assert_eq!(desk.chosen(), expected);
+        }
+    }
+
+    /// The user has seen it by then, and maybe chosen something to go with it.
+    #[test]
+    fn what_was_there_at_the_start_is_kept_when_it_goes_away() {
+        let mut desk = Desk::new();
+        desk.detected();
+        desk.checked(SaveStatus::Invalid("locked".into()), usable());
+        desk.checked(gone(), GameStatus::Unusable);
+        assert_eq!(desk.chosen(), (LAST, LAST));
     }
 }

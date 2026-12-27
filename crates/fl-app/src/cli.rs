@@ -129,7 +129,7 @@ pub struct RunArgs {
     /// Write the updated save here instead of updating the input save in place
     #[arg(short, long, value_name = "PATH")]
     pub output: Option<PathBuf>,
-    /// Game folder (the one that contains the download folder with data_extra.cpk); required, the player and club lists are read from the game
+    /// Folder the game is installed in (the one that contains the download folder); required, the player and club lists are read from the game
     #[arg(long, value_name = "DIR")]
     pub game_root: Option<PathBuf>,
     /// Transfer window
@@ -138,10 +138,10 @@ pub struct RunArgs {
     /// Only transfers on or after this date (YYYY-MM-DD)
     #[arg(long, value_name = "DATE", value_parser = parse_date)]
     pub since: Option<NaiveDate>,
-    /// Focus on one club (name or FotMob id)
-    #[arg(long, value_name = "CLUB")]
+    /// Only these clubs, divided by commas (names or FotMob ids)
+    #[arg(long, value_name = "CLUBS")]
     pub club: Option<String>,
-    /// Minimum player-name match confidence, 0-100 (default 80; 0 accepts any match)
+    /// Minimum player-name match confidence, 0-100 (default 80; 100 only takes the exact name)
     #[arg(long, value_name = "PERCENT", value_parser = parse_percentage)]
     pub threshold: Option<f64>,
     /// Keep full rosters unchanged instead of releasing a squad player
@@ -349,16 +349,29 @@ fn exit_code(error: &UpdateError) -> i32 {
     }
 }
 
-/// Prints one line per distinct progress message, tagged with its stage.
+/// Prints one line per distinct progress message, tagged with its stage. Of
+/// hundreds of things counted one by one, every tenth of the way is enough.
 #[derive(Default)]
 struct ProgressPrinter {
     last: String,
+    /// The count of the last such line: stage, total and tenths done.
+    counted: Option<(Stage, u32, u64)>,
 }
 
 impl ProgressPrinter {
     fn print(&mut self, out: &mut dyn Write, progress: &Progress) -> io::Result<()> {
         if progress.message.is_empty() || progress.message == self.last {
             return Ok(());
+        }
+        let counted = (progress.total > 0).then(|| {
+            let tenths = u64::from(progress.current) * 10 / u64::from(progress.total);
+            (progress.stage, progress.total, tenths)
+        });
+        if counted.is_some() {
+            if counted == self.counted {
+                return Ok(());
+            }
+            self.counted = counted;
         }
         let step = Stage::ALL
             .iter()
@@ -470,7 +483,7 @@ pub fn print_skipped(
     let relevant = skipped.iter().filter(|item| item.relevant).count();
     writeln!(
         out,
-        "\nNot applied: {} transfers ({relevant} touch this save; players missing from the \
+        "\nNot applied: {} changes ({relevant} touch this save; players missing from the \
          save are reported, never created)",
         skipped.len()
     )?;
@@ -796,6 +809,34 @@ mod tests {
     }
 
     #[test]
+    fn of_many_things_counted_every_tenth_of_the_way_is_printed() {
+        let mut printer = ProgressPrinter::default();
+        let mut print = |message: String, current: u32, total: u32| {
+            let mut out = Vec::new();
+            let progress = Progress {
+                stage: Stage::Fetching,
+                message,
+                current,
+                total,
+            };
+            printer.print(&mut out, &progress).unwrap();
+            String::from_utf8(out).unwrap()
+        };
+        let mut lines = Vec::new();
+        for club in 1..=565 {
+            lines.extend((club == 300).then(|| print("Something else".into(), 0, 0)));
+            lines.push(print(format!("Club {club}"), club, 565));
+        }
+        lines.retain(|line| !line.is_empty());
+        assert_eq!(lines.len(), 12);
+        assert_eq!(lines[0], "[2/7] Club 1 (1/565)\n");
+        assert_eq!(lines[11], "[2/7] Club 565 (565/565)\n");
+        assert!(lines.contains(&"[2/7] Something else\n".to_owned()));
+        // The next round starts over.
+        assert_eq!(print("Club 1".into(), 1, 565), "[2/7] Club 1 (1/565)\n");
+    }
+
+    #[test]
     fn run_prints_progress_skipped_groups_and_summary() {
         let dir = tempfile::tempdir().unwrap();
         let save = dir.path().join("EDIT00000000");
@@ -839,7 +880,7 @@ mod tests {
         assert_eq!(text.matches("Fetching Chelsea").count(), 1, "{text}");
         assert!(text.contains("[2/7] Fetching Chelsea (1/2)"), "{text}");
         assert!(
-            text.contains("Not applied: 2 transfers (1 touch this save"),
+            text.contains("Not applied: 2 changes (1 touch this save"),
             "{text}"
         );
         let relevant_first =

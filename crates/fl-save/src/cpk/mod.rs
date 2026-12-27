@@ -1,5 +1,5 @@
 //! Reader for CRIWARE CPK archives as used by PES/Football Life
-//! (`data_extra.cpk`, patch datapacks): `@UTF` header, table of contents
+//! (`data_extra.cpk`, `dt80_700E_x64.cpk`): `@UTF` header, table of contents
 //! (standard or the protected "mode 5" shape) and stored (uncompressed) files.
 //!
 //! Only the header and TOC are read when an archive is opened; payloads are
@@ -14,6 +14,8 @@ use std::path::Path;
 use utf::Table;
 
 const DATA_BASE: u64 = 0x800;
+/// How a payload begins that the archive holds compressed.
+const COMPRESSED: &[u8] = b"CRILAYLA";
 
 #[derive(Debug, thiserror::Error)]
 pub enum CpkError {
@@ -131,6 +133,11 @@ impl<R: Read + Seek> Cpk<R> {
         self.reader.seek(SeekFrom::Start(start))?;
         let mut payload = vec![0u8; file_size as usize];
         self.reader.read_exact(&mut payload)?;
+        if payload.starts_with(COMPRESSED) {
+            return Err(CpkError::format(format!(
+                "CPK file {member:?} is compressed (CRILAYLA), which is not supported"
+            )));
+        }
         Ok(payload)
     }
 

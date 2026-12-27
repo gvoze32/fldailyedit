@@ -13,6 +13,7 @@ use fl_sources::team_index::TeamEntry;
 
 use crate::api::{CancelToken, ErrorCode, Stage, UpdateError};
 use crate::native::NativeFiles;
+use crate::pages::PreviewPages;
 
 /// Source of the current UTC time.
 pub trait Clock: Send + Sync {
@@ -56,6 +57,8 @@ pub struct Services {
     /// FotMob team list to use as-is; `None` reads the state-directory copy or
     /// downloads it from FotMob (see [`crate::team_catalog`]).
     pub team_index: Option<Arc<[TeamEntry]>>,
+    /// What previews have downloaded: keep the services to reuse it.
+    pub preview_pages: PreviewPages,
 }
 
 impl Services {
@@ -67,6 +70,7 @@ impl Services {
             native_files: NativeFiles::default(),
             skip_sleeps: false,
             team_index: None,
+            preview_pages: PreviewPages::default(),
         }
     }
 

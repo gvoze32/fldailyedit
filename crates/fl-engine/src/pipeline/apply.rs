@@ -7,13 +7,13 @@
 use std::collections::{HashMap, HashSet};
 
 use fl_save::edit_file::EditFile;
-use fl_save::layout::TacticalField;
+use fl_save::layout::{MIN_CLUB_ROSTER_SIZE, TacticalField};
 use fl_save::roster::{AddRequest, MoveRequest, RepairOptions, RosterErrorKind};
 use fl_sources::model::ScrapeResult;
 
 use super::Reporter;
 use super::prepare::fail;
-use super::records::{captain_entry, roster_map, transfer_entry};
+use super::records::{captain_entry, made_room_entry, roster_map, transfer_entry};
 use crate::api::{CancelToken, ChangeCounts, ErrorCode, Progress, Stage, UpdateError, UpdateParts};
 use crate::log::LogRecord;
 use crate::native::NativeData;
@@ -201,7 +201,7 @@ pub(crate) fn apply(
         if index % 25 == 0 && total > 0 {
             reporter.emit(Progress {
                 stage,
-                message: format!("Applying changes {index}/{total}"),
+                message: "Applying changes".to_owned(),
                 current: u32::try_from(index).unwrap_or(u32::MAX),
                 total: u32::try_from(total).unwrap_or(u32::MAX),
             });
@@ -210,15 +210,6 @@ pub(crate) fn apply(
         let transfer = &matched.transfer;
         if planned.action == RosterAction::Skip {
             counts.safety_skipped += 1;
-            let reason = if planned.reason.is_empty() {
-                "state mismatch"
-            } else {
-                &planned.reason
-            };
-            reporter.say(
-                stage,
-                format!("⚠ Safety skip {}: {reason}", display_name(matched)),
-            );
             continue;
         }
         let Some(player_id) = matched.player_id else {
@@ -229,6 +220,26 @@ pub(crate) fn apply(
             counts.unchanged += 1;
             continue;
         }
+        // The plan counts on everybody who joins before, but the save may have
+        // refused one of them.
+        if matches!(planned.action, RosterAction::Move | RosterAction::Release)
+            && let Some(club) = planned.current_team_id.or(matched.from.team())
+            && let Some(roster) = edit.roster(club)
+            && roster.roster().count() <= MIN_CLUB_ROSTER_SIZE
+        {
+            counts.safety_skipped += 1;
+            applied.refused.push(SkippedTransfer::from_match(
+                matched,
+                "roster_minimum",
+                &format!(
+                    "{} would drop below {MIN_CLUB_ROSTER_SIZE} players",
+                    input.matcher.team_name(club)
+                ),
+                &[],
+                Some(input.club_ids),
+            ));
+            continue;
+        }
         let native_metadata = input.native.transfer_metadata(player_id);
         let preferred_shirt = input
             .parts
@@ -237,7 +248,8 @@ pub(crate) fn apply(
             .flatten();
         let mut previous_shirt = None;
 
-        let outcome: Result<(), (RosterErrorKind, String)> = match planned.action {
+        // Whom a full club let go of for this signing, if the save took it.
+        let outcome: Result<Option<u32>, (RosterErrorKind, String)> = match planned.action {
             RosterAction::ShirtUpdate => {
                 let Some(target) = preferred_shirt else {
                     counts.unchanged += 1;
@@ -280,20 +292,17 @@ pub(crate) fn apply(
                 }
                 if let Some(status) = status.filter(|status| !status.is_clear()) {
                     counts.safety_skipped += 1;
-                    let detail = match status.conflict_player {
-                        Some(other) => format!(
-                            "shirt #{target} is already assigned to player {other} on team {}",
-                            to_team.unwrap_or(0)
-                        ),
-                        None => status.reason.clone(),
-                    };
-                    reporter.say(
-                        stage,
-                        format!("⚠ Safety skip {}: {detail}", display_name(matched)),
-                    );
+                    let detail = shirt_refusal(status, target, input.matcher);
+                    applied.refused.push(SkippedTransfer::from_match(
+                        matched,
+                        "shirt_number_taken",
+                        &detail,
+                        &[],
+                        Some(input.club_ids),
+                    ));
                     continue;
                 }
-                Ok(())
+                Ok(None)
             }
             RosterAction::Move => {
                 let (Some(from), Some(to)) = (planned.current_team_id, to_team) else {
@@ -309,7 +318,7 @@ pub(crate) fn apply(
                 request.allow_overflow_release = input.allow_overflow_release;
                 request.planned_overflow_player_id = planned.overflow_player_id;
                 edit.move_player(&request)
-                    .map(|_| ())
+                    .map(|placement| placement.released)
                     .map_err(|e| (e.kind(), e.detail().to_owned()))
             }
             RosterAction::Add => {
@@ -326,7 +335,7 @@ pub(crate) fn apply(
                 request.allow_overflow_release = input.allow_overflow_release;
                 request.planned_overflow_player_id = planned.overflow_player_id;
                 edit.add_player(&request)
-                    .map(|_| ())
+                    .map(|placement| placement.released)
                     .map_err(|e| (e.kind(), e.detail().to_owned()))
             }
             RosterAction::Release => {
@@ -338,23 +347,16 @@ pub(crate) fn apply(
                     ));
                 };
                 edit.release_player(player_id, from)
+                    .map(|()| None)
                     .map_err(|e| (e.kind(), e.detail().to_owned()))
             }
             RosterAction::Skip | RosterAction::Noop => continue,
         };
 
-        if let Err((kind, detail)) = outcome {
-            if is_safe_refusal(kind) {
+        let released = match outcome {
+            Ok(released) => released,
+            Err((kind, detail)) if is_safe_refusal(kind) => {
                 counts.safety_skipped += 1;
-                let shown = if detail.is_empty() {
-                    kind.as_str()
-                } else {
-                    &detail
-                };
-                reporter.say(
-                    stage,
-                    format!("⚠ Safety skip {}: {shown}", display_name(matched)),
-                );
                 applied.refused.push(SkippedTransfer::from_match(
                     matched,
                     kind.as_str(),
@@ -364,12 +366,14 @@ pub(crate) fn apply(
                 ));
                 continue;
             }
-            return Err(apply_failed(
-                display_name(matched),
-                matched.action_type(),
-                &detail,
-            ));
-        }
+            Err((_, detail)) => {
+                return Err(apply_failed(
+                    display_name(matched),
+                    matched.action_type(),
+                    &detail,
+                ));
+            }
+        };
 
         if planned.action == RosterAction::ShirtUpdate {
             counts.shirt_numbers += 1;
@@ -386,6 +390,25 @@ pub(crate) fn apply(
                     .flatten()
                     .filter(|team| input.club_ids.contains(team)),
             );
+        }
+        if let Some(released) = released {
+            counts.transfers += 1;
+            let name = player_name(input.matcher, released);
+            reporter.say(
+                stage,
+                format!(
+                    "⚠ {} is full: {name} was released to make room for {}",
+                    matched.matched_to_team,
+                    display_name(matched)
+                ),
+            );
+            applied.entries.push(made_room_entry(
+                matched,
+                display_name(matched),
+                (released, name),
+                input.native.transfer_metadata(released),
+                input.dry_run,
+            ));
         }
         applied.entries.push(transfer_entry(
             matched,
@@ -460,6 +483,24 @@ pub(crate) fn apply(
         ),
     );
     Ok(applied)
+}
+
+/// Why a shirt number was not given, in words.
+fn shirt_refusal(status: &ShirtStatus, number: u32, matcher: &dyn PlayerMatcher) -> String {
+    let Some(other) = status.conflict_player else {
+        return if status.reason.starts_with("duplicate_shirt_number") {
+            format!("shirt #{number} is listed for several players of the club")
+        } else {
+            status.reason.clone()
+        };
+    };
+    format!("shirt #{number} is worn by {}", player_name(matcher, other))
+}
+
+/// What the save calls a player.
+fn player_name(matcher: &dyn PlayerMatcher, player_id: u32) -> String {
+    let name = matcher.player_names(player_id).first();
+    name.map_or_else(|| format!("player {player_id}"), |(_, name)| name.clone())
 }
 
 /// Classify every shirt update of `team` against the live roster.
@@ -557,9 +598,12 @@ fn align_game_plans(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::log::{MADE_ROOM, MADE_ROOM_FOR};
     use crate::matcher::NameMatcher;
     use crate::planning::{MatchedTransfer, PlannedRosterAction, Side};
     use crate::test_support::base_save;
+    use fl_save::model::Position;
+    use fl_sources::model::{Transfer, TransferType};
 
     fn run_plan(
         edit: &mut EditFile,
@@ -613,11 +657,134 @@ mod tests {
         assert_eq!(applied.refused[0].reason, "source_player_missing");
     }
 
+    #[test]
+    fn a_player_released_to_make_room_is_on_record() {
+        let Some(mut edit) = base_save() else { return };
+        let mut clubs: Vec<u32> = edit.club_team_ids().iter().copied().collect();
+        clubs.sort_unstable();
+        let (club, others) = (clubs[0], &clubs[1..]);
+        let roster = |edit: &EditFile, club: u32| -> Vec<u32> {
+            edit.roster(club).unwrap().roster().collect()
+        };
+        // One player of each other club, until this one is full.
+        let mut joining = others.iter().filter_map(|&other| {
+            let players = roster(&edit, other);
+            (players.len() > 20).then(|| (other, players[players.len() - 1]))
+        });
+        let missing = 40 - roster(&edit, club).len();
+        let fillers: Vec<(u32, u32)> = joining.by_ref().take(missing).collect();
+        let (from, signing) = joining.next().unwrap();
+        for (other, player) in fillers {
+            let request = MoveRequest::new(player, other, club);
+            edit.move_player(&request).unwrap();
+        }
+        edit.reset_session();
+        let before = roster(&edit, club);
+        assert_eq!(before.len(), 40);
+
+        let mut matched = MatchedTransfer::new(Default::default());
+        matched.player_id = Some(signing);
+        matched.matched_player_name = "New Signing".to_owned();
+        matched.matched_to_team = "Full Club".to_owned();
+        matched.from = Side::Team(from);
+        matched.to = Side::Team(club);
+        let action = PlannedRosterAction::new(matched, RosterAction::Move, Some(from));
+        let applied = run_plan(&mut edit, vec![action], &CancelToken::new()).unwrap();
+
+        let after = roster(&edit, club);
+        let gone = before.iter().find(|player| !after.contains(player));
+        let gone = *gone.expect("somebody made room");
+        assert_eq!(applied.counts.transfers, 2);
+        let [release, transfer] = applied.entries.as_slice() else {
+            panic!("{:?}", applied.entries);
+        };
+        assert!(release.is_roster_release());
+        assert_eq!(release.transfer_type, MADE_ROOM);
+        assert_eq!((release.player_id, release.from_team_id), (gone, club));
+        assert_eq!(release.from_team, "Full Club");
+        assert_eq!((release.to_team_id, release.confidence), (0, 100.0));
+        assert_eq!(release.native_metadata[MADE_ROOM_FOR], "New Signing");
+        assert_eq!(transfer.player_id, signing);
+    }
+
+    #[test]
+    fn a_refused_shirt_number_says_who_wears_it() {
+        let Some(mut edit) = base_save() else { return };
+        let club = *edit.club_team_ids().iter().min().unwrap();
+        let players: Vec<u32> = edit.roster(club).unwrap().roster().take(3).collect();
+        let [wearer, second, third] = players[..] else {
+            panic!("{players:?}");
+        };
+        let worn = u32::from(edit.player_shirt_number(club, wearer).unwrap());
+        let wants = |player: u32, number: u32| {
+            let mut matched = MatchedTransfer::new(Transfer {
+                transfer_type: TransferType::ShirtNumberUpdate,
+                shirt_number: Some(number),
+                ..Transfer::default()
+            });
+            matched.player_id = Some(player);
+            matched.to = Side::Team(club);
+            PlannedRosterAction::new(matched, RosterAction::ShirtUpdate, Some(club))
+        };
+        let mut details = |actions| {
+            let applied = run_plan(&mut edit, actions, &CancelToken::new()).unwrap();
+            assert_eq!(applied.counts.shirt_numbers, 0);
+            let rows = applied.refused.into_iter();
+            rows.map(|row| (row.reason, row.detail)).collect::<Vec<_>>()
+        };
+        let refused = |detail: String| ("shirt_number_taken".to_owned(), detail);
+        assert_eq!(
+            details(vec![wants(second, worn)]),
+            [refused(format!("shirt #{worn} is worn by player {wearer}"))]
+        );
+        let twice = "shirt #99 is listed for several players of the club".to_owned();
+        assert_eq!(
+            details(vec![wants(second, 99), wants(third, 99)]),
+            [refused(twice.clone()), refused(twice)]
+        );
+    }
+
     /// Releasing a club's last goalkeeper (a live squad that lists keepers the
     /// save cannot match) skips that event; it must not fail the whole run.
     #[test]
     fn a_refused_last_goalkeeper_skips_the_event() {
         assert!(is_safe_refusal(RosterErrorKind::LastGoalkeeper));
+    }
+
+    /// Somebody the plan counts on did not come.
+    #[test]
+    fn nobody_leaves_a_club_that_has_no_more_than_it_needs() {
+        let Some(mut edit) = base_save() else { return };
+        let mut clubs: Vec<u32> = edit.club_team_ids().iter().copied().collect();
+        clubs.sort_unstable();
+        let (club, other) = (clubs[0], clubs[1]);
+        let players: Vec<u32> = edit.roster(club).unwrap().roster().collect();
+        let keeps_goal = |&player: &u32| edit.player_position(player) == Some(Position::Gk);
+        let (keepers, mut others): (Vec<u32>, Vec<u32>) =
+            players.iter().copied().partition(keeps_goal);
+        let spare = others.split_off(MIN_CLUB_ROSTER_SIZE + 1 - keepers.len());
+        for player in spare {
+            edit.release_player(player, club).unwrap();
+        }
+        let leaves = |player: u32, action: RosterAction| {
+            let mut matched = MatchedTransfer::new(Transfer::default());
+            matched.player_id = Some(player);
+            matched.from = Side::Team(club);
+            if action == RosterAction::Move {
+                matched.to = Side::Team(other);
+            }
+            PlannedRosterAction::new(matched, action, Some(club))
+        };
+        for action in [RosterAction::Release, RosterAction::Move] {
+            let mut edit = EditFile::from_bytes(edit.bytes().to_vec()).unwrap();
+            let actions = others[..2].iter().map(|&player| leaves(player, action));
+            let applied = run_plan(&mut edit, actions.collect(), &CancelToken::new()).unwrap();
+            assert_eq!(applied.counts.transfers, 1, "{action:?}");
+            let refused = applied.refused.iter().map(|row| row.reason.as_str());
+            assert_eq!(refused.collect::<Vec<_>>(), ["roster_minimum"]);
+            assert_eq!(edit.roster(club).unwrap().roster().count(), 16);
+            assert!(edit.validate_integrity().is_valid());
+        }
     }
 
     #[test]

@@ -25,7 +25,7 @@ pub fn plan_gameplan_formations(
 ) -> Vec<(u32, String)> {
     let mut planned: Vec<(u32, String)> = Vec::new();
     let mut conflicted: HashSet<u32> = HashSet::new();
-    for snapshot in snapshots.iter().filter(|snapshot| snapshot.complete) {
+    for snapshot in snapshots {
         let Some(formation) = snapshot
             .formation
             .as_deref()
@@ -168,7 +168,8 @@ pub fn plan_captain_updates(
                         ..PlayerQuery::default()
                     },
                 );
-                (found.id, found.name, found.confidence)
+                let player = found.id.filter(|id| roster_ids.contains(id));
+                (player, found.name, found.confidence)
             }
         };
         let Some(player_id) = player_id else {
@@ -198,7 +199,7 @@ pub fn plan_captain_updates(
     planned
 }
 
-/// Save clubs with a complete live squad snapshot: their XI and bench are
+/// Save clubs with a live squad snapshot: their XI and bench are
 /// re-picked by native rating (never from a match lineup).
 pub fn plan_lineup_clubs(
     snapshots: &[SquadSnapshot],
@@ -207,7 +208,6 @@ pub fn plan_lineup_clubs(
 ) -> HashSet<u32> {
     snapshots
         .iter()
-        .filter(|snapshot| snapshot.complete)
         .filter_map(|snapshot| fotmob_team_map.get(&snapshot.team_id_fotmob).copied())
         .filter(|team_id| club_ids.contains(team_id))
         .collect()

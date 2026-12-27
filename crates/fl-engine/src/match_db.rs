@@ -4,10 +4,12 @@
 use std::collections::{BTreeMap, HashMap};
 
 use fl_save::edit_file::EditFile;
-use fl_save::model::NativePlayers;
+use fl_save::model::{NativePlayers, Position};
 use fl_save::native::TeamBinDatabase;
 
+use crate::countries::fotmob_codes;
 use crate::matcher::{NameMatcher, PlayerAttrs};
+use crate::pes_names::real_name;
 
 /// Everything name matching needs from one save.
 pub struct MatchDatabase {
@@ -25,19 +27,36 @@ pub struct MatchDatabase {
 ///
 /// Football Life saves abbreviate their own club names, so the game's
 /// `Team.bin` supplies them (a club it lacks keeps the save's name). PES 2021
-/// saves use the save's names.
+/// saves use the save's names, but for those the game made up.
 pub fn save_club_names(edit: &EditFile, teams: Option<&TeamBinDatabase>) -> BTreeMap<u32, String> {
-    let native_names = if edit.is_pes21() { None } else { teams };
+    let pes_2021 = edit.is_pes21();
     let clubs = edit.club_team_ids();
     edit.teams()
         .into_iter()
         .filter(|team| clubs.contains(&team.team_id))
         .map(|team| {
-            let name = native_names
-                .and_then(|teams| teams.get(team.team_id))
-                .map_or(team.name, |record| record.name.clone());
+            let native = teams.and_then(|teams| teams.get(team.team_id));
+            let name = if pes_2021 {
+                let countries = native.map_or(&[][..], |record| fotmob_codes(record.country));
+                real_name(&team.name, countries).map_or(team.name, str::to_owned)
+            } else {
+                native.map_or(team.name, |record| record.name.clone())
+            };
             (team.team_id, name)
         })
+        .collect()
+}
+
+/// FotMob's codes for the country of each of `clubs`, from the game's
+/// `Team.bin`. Clubs of an unknown country are left out.
+pub fn save_club_countries(
+    clubs: &BTreeMap<u32, String>,
+    teams: Option<&TeamBinDatabase>,
+) -> HashMap<u32, &'static [&'static str]> {
+    clubs
+        .keys()
+        .filter_map(|&id| Some((id, fotmob_codes(teams?.get(id)?.country))))
+        .filter(|(_, codes)| !codes.is_empty())
         .collect()
 }
 
@@ -46,7 +65,7 @@ pub fn save_club_names(edit: &EditFile, teams: Option<&TeamBinDatabase>) -> BTre
 ///
 /// `native` is the same Player.bin source attached to `edit`; it supplies the
 /// ages of players the catalog does not merge.
-/// `teams` is the game's Team.bin (club names of Football Life saves).
+/// `teams` is the game's Team.bin (see [`save_club_names`]).
 pub fn build_match_database(
     edit: &EditFile,
     native: Option<&dyn NativePlayers>,
@@ -80,45 +99,38 @@ pub fn build_match_database(
     // would trade places on every rerun. The registered position stays the
     // catalog's: provider position labels are loose, and widening that check
     // to every free agent would reject exact-name matches whose label differs.
+    let label = |position: Option<Position>| {
+        position
+            .map(|position| position.name().to_owned())
+            .unwrap_or_default()
+    };
     let attrs: HashMap<u32, PlayerAttrs> = catalog
         .iter()
-        .filter_map(|p| {
-            let age = native
+        .map(|p| {
+            let record = native
                 .and_then(|native| native.native_player(p.player_id))
-                .map(|record| record.age)
-                .filter(|&age| age != 0)
-                .unwrap_or(p.age);
-            (p.position.is_some() || age != 0).then(|| {
-                (
-                    p.player_id,
-                    PlayerAttrs {
-                        position: p
-                            .position
-                            .map(|pos| pos.name().to_owned())
-                            .unwrap_or_default(),
-                        nationality: String::new(),
-                        age,
-                    },
-                )
-            })
+                .unwrap_or_default();
+            let attrs = PlayerAttrs {
+                position: label(p.position),
+                nationality: String::new(),
+                age: if record.age != 0 { record.age } else { p.age },
+                native_position: label(record.position),
+                countries: fotmob_codes(record.nationality),
+                height: record.height,
+                other_name: record.name.to_owned(),
+                shirt_name: if p.print_name.is_empty() {
+                    record.print_name.to_owned()
+                } else {
+                    p.print_name.clone()
+                },
+            };
+            (p.player_id, attrs)
         })
         .collect();
 
-    // The team database is keyed by club NAME, so of several clubs with the
-    // same name only the last one stays matchable.
-    let mut by_name: Vec<(String, u32)> = Vec::new();
-    let mut position: HashMap<&str, usize> = HashMap::new();
-    for (&id, name) in &club_names {
-        match position.get(name.as_str()) {
-            Some(&at) => by_name[at].1 = id,
-            None => {
-                position.insert(name, by_name.len());
-                by_name.push((name.clone(), id));
-            }
-        }
-    }
+    let clubs = club_names.iter().map(|(&id, name)| (name.clone(), id));
     MatchDatabase {
-        matcher: NameMatcher::new(records, attrs, by_name),
+        matcher: NameMatcher::new(records, attrs, clubs),
         club_names,
         rosters,
         player_names,
@@ -129,7 +141,8 @@ pub fn build_match_database(
 mod tests {
     use super::*;
     use crate::test_support::base_save;
-    use fl_save::model::{NativePlayer, Position};
+    use fl_save::layout;
+    use fl_save::model::NativePlayer;
     use std::collections::HashSet;
     use std::sync::Arc;
 
@@ -144,16 +157,66 @@ mod tests {
             (player_id == self.player_id).then_some(NativePlayer {
                 player_id,
                 name: "Free Agent",
-                print_name: "",
                 position: Some(Position::Gk),
                 age: self.age,
-                abilities: None,
+                ..NativePlayer::default()
             })
         }
 
         fn native_ids(&self) -> Vec<u32> {
             vec![self.player_id]
         }
+    }
+
+    /// A save of three clubs, and its game's `Team.bin`.
+    fn three_clubs(names: [&str; 3]) -> (EditFile, TeamBinDatabase) {
+        const CLUBS: [(u32, u16); 3] = [(101, 204), (102, 204), (2001, 144)];
+        let mut save = vec![0; layout::EXPECTED_DATA_SIZE];
+        save[layout::HDR_TEAM_COUNT] = 3;
+        let mut teams = Vec::new();
+        for (slot, ((id, country), name)) in CLUBS.into_iter().zip(names).enumerate() {
+            let entry = layout::TEAM_START + slot * layout::TEAM_ENTRY_SIZE;
+            save[entry..entry + 4].copy_from_slice(&id.to_le_bytes());
+            let at = entry + layout::TE_TEAM_NAME;
+            save[at..at + name.len()].copy_from_slice(name.as_bytes());
+            let league = layout::COMPETITION_ENTRY_START + slot * 4;
+            save[league..league + 4].copy_from_slice(&id.to_le_bytes());
+
+            let mut record = vec![0; 1532];
+            record[0x08..0x0C].copy_from_slice(&id.to_le_bytes());
+            record[0x46..0x48].copy_from_slice(&(country << 2).to_le_bytes());
+            record[0x170..0x174].copy_from_slice(b"Game");
+            teams.extend(record);
+        }
+        let teams = TeamBinDatabase::from_bytes(&teams).unwrap();
+        (EditFile::from_bytes(save).unwrap(), teams)
+    }
+
+    #[test]
+    fn a_pes_2021_save_has_its_clubs_real_names() {
+        let (mut edit, teams) = three_clubs(["ARSENAL", "CHELSEA B", "ARSENAL"]);
+        let names = |edit: &EditFile, teams| -> Vec<String> {
+            save_club_names(edit, teams).into_values().collect()
+        };
+        assert_eq!(names(&edit, Some(&teams)), ["Game", "Game", "Game"]);
+        edit.set_pes21(true);
+        assert_eq!(
+            names(&edit, Some(&teams)),
+            ["ARSENAL", "Chelsea", "Arsenal de Sarandí"]
+        );
+        assert_eq!(names(&edit, None), ["ARSENAL", "Chelsea", "ARSENAL"]);
+    }
+
+    /// Each of several clubs of one name keeps it, but nobody knows which of
+    /// them the name alone means.
+    #[test]
+    fn clubs_of_one_name_all_have_it() {
+        let (edit, _) = three_clubs(["Nacional", "Rangers", "Nacional"]);
+        let matcher = build_match_database(&edit, None, None).matcher;
+        assert_eq!(matcher.team_name(101), Some("Nacional"));
+        assert_eq!(matcher.team_name(2001), Some("Nacional"));
+        assert_eq!(matcher.match_team("Rangers", None).id, Some(102));
+        assert_eq!(matcher.match_team("Nacional", None).id, None);
     }
 
     /// Native Player.bin ages apply to every catalog player, not only the

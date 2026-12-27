@@ -109,6 +109,7 @@ fn playerbin(
     let raw = match source {
         "reference_player_bin" => fs::read(reference.join("Player.bin")).ok(),
         "data_extra" | "data_s2526" => cpk(reference.join(format!("{source}.cpk"))),
+        // The one sample of PES 2021's own save and archive formats here.
         other => cpk(reference.join("T99 Patch V10").join(format!("{other}.cpk"))),
     }?;
     let database = Arc::new(PlayerBinDatabase::from_bytes(&raw).expect("Player.bin"));
@@ -657,5 +658,5 @@ reference_tests! {
     epltactic_sequences_match_python => "EDIT00000000epltactic",
     gondowan_sequences_match_python => "EDIT00000000gondowan",
     orifl_sequences_match_python => "EDIT00000000orifl",
-    t99_sequences_match_python => "EDIT00000000t99",
+    pes21_format_sequences_match_python => "EDIT00000000t99",
 }

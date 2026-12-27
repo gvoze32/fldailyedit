@@ -1,10 +1,11 @@
 //! Does the chosen game folder know the players of the chosen save?
 //!
 //! A save's rosters only hold player ids; names, ages and ratings come from the
-//! game's `Player.bin`. Several archives can carry one (`data_extra.cpk` is the
-//! newest, `data_s2526.cpk` the older base), and a save made on the newer game
-//! lists players the older one has never heard of. This module scores every
-//! archive against the save and words the result for people.
+//! game's `Player.bin`. Several archives can carry one (Football Life's
+//! `data_extra.cpk` is the newest, `data_s2526.cpk` the older base; PES 2021
+//! brings one with each data pack), and a save made on the newer game lists
+//! players the older one has never heard of. This module scores every archive
+//! against the save and words the result for people.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -15,7 +16,7 @@ use fl_save::native::{PlayerBinScan, scan_player_bins};
 
 use crate::locations::InspectError;
 
-/// File name of the newest game data archive.
+/// File name of Football Life's newest game data archive.
 const DATA_EXTRA: &str = "data_extra.cpk";
 
 /// One game archive with a `Player.bin`, and how many of the save's players it lacks.
@@ -37,9 +38,9 @@ impl ArchiveCoverage {
 /// How well a game folder covers the players a save needs from `Player.bin`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GameCoverage {
-    /// The folder the archives were looked for in.
-    pub download: PathBuf,
-    /// Whether `data_extra.cpk` exists there.
+    /// The folder the game is installed in.
+    pub folder: PathBuf,
+    /// Whether Football Life's `data_extra.cpk` is among its archives.
     pub data_extra_found: bool,
     /// Archives that hold a `Player.bin`, in the order the app prefers them.
     pub archives: Vec<ArchiveCoverage>,
@@ -50,10 +51,10 @@ pub struct GameCoverage {
 impl GameCoverage {
     /// Summarize a scan of `game_root`.
     pub fn from_scan(game_root: &Path, scan: &PlayerBinScan) -> Self {
-        let download = discover::download_folder(game_root);
+        let archives = discover::find_game_cpks(game_root);
         Self {
-            data_extra_found: download.join(DATA_EXTRA).is_file(),
-            download,
+            folder: discover::installation(game_root),
+            data_extra_found: archives.iter().any(|path| path.ends_with(DATA_EXTRA)),
             archives: scan
                 .candidates
                 .iter()
@@ -77,15 +78,15 @@ impl GameCoverage {
             .is_some_and(|archive| archive.missing == 0)
     }
 
-    /// Plain-words explanation of why the game folder does not fit the save;
-    /// empty when it does.
-    pub fn problem(&self) -> String {
+    /// Plain-words explanation of why the game folder does not fit the save,
+    /// which may be one of `pes_2021`; empty when it does.
+    pub fn problem(&self, pes_2021: bool) -> String {
         if self.is_complete() {
             return String::new();
         }
-        let download = self.download.display();
+        let folder = self.folder.display();
         let mut text = match self.chosen_archive() {
-            None => format!("No game file in {download} holds the player list (Player.bin)."),
+            None => format!("No game file in {folder} holds the player list (Player.bin)."),
             Some(best) => {
                 let per_archive: Vec<String> = self
                     .archives
@@ -100,18 +101,23 @@ impl GameCoverage {
                     .collect();
                 format!(
                     "The game files do not match this save: {} players on its rosters are not in \
-                     the game's player list. Checked {download}: {}.",
+                     the game's player list. Checked {folder}: {}.",
                     with_separators(best.missing),
                     per_archive.join("; ")
                 )
             }
         };
-        if self.data_extra_found {
+        if pes_2021 {
+            text.push_str(
+                " Choose the PES 2021 folder this save was made with (the one that contains the \
+                 Data and download folders), with its latest data pack installed.",
+            );
+        } else if self.data_extra_found {
             text.push_str(" Choose the folder of the game this save was made with.");
         } else {
             text.push_str(&format!(
-                " {DATA_EXTRA} was not found in {download}. Install the latest Football Life \
-                 update there, or choose the folder of the game you actually play."
+                " {DATA_EXTRA} was not found in its download folder. Install the latest Football \
+                 Life update there, or choose the folder of the game you actually play."
             ));
         }
         text
@@ -142,7 +148,7 @@ mod tests {
             })
             .collect();
         GameCoverage {
-            download: PathBuf::from("/g/download"),
+            folder: PathBuf::from("/g"),
             data_extra_found,
             chosen: fl_save::native::best_by_coverage(archives.iter().map(|a| a.missing)),
             archives,
@@ -154,30 +160,41 @@ mod tests {
         let covered = coverage(&[1540, 0], true);
         assert!(covered.is_complete());
         assert_eq!(covered.chosen, Some(1));
-        assert!(covered.problem().is_empty());
+        assert!(covered.problem(false).is_empty() && covered.problem(true).is_empty());
     }
 
     #[test]
     fn the_problem_names_each_archive_and_the_missing_update() {
-        let text = coverage(&[1540], false).problem();
+        let text = coverage(&[1540], false).problem(false);
         assert!(text.contains("1,540 players"), "{text}");
         assert!(text.contains("pack0.cpk is missing 1,540"), "{text}");
-        assert!(text.contains("/g/download"), "{text}");
+        assert!(text.contains("Checked /g:"), "{text}");
         assert!(text.contains("data_extra.cpk was not found in"), "{text}");
         assert!(
             text.contains("Install the latest Football Life update"),
             "{text}"
         );
 
-        let text = coverage(&[30, 12], true).problem();
+        let text = coverage(&[30, 12], true).problem(false);
         assert!(text.contains("12 players"), "{text}");
         assert!(!text.contains("was not found"), "{text}");
         assert!(text.contains("this save was made with"), "{text}");
     }
 
     #[test]
+    fn a_pes_2021_save_is_not_sent_to_football_life() {
+        for found in [true, false] {
+            let text = coverage(&[1540], found).problem(true);
+            assert!(text.contains("pack0.cpk is missing 1,540"), "{text}");
+            assert!(text.contains("latest data pack"), "{text}");
+            assert!(!text.contains("data_extra"), "{text}");
+            assert!(!text.contains("Football Life"), "{text}");
+        }
+    }
+
+    #[test]
     fn a_folder_without_any_player_list_says_so() {
-        let text = coverage(&[], false).problem();
+        let text = coverage(&[], false).problem(false);
         assert!(text.contains("holds the player list"), "{text}");
         assert!(text.contains("data_extra.cpk was not found"), "{text}");
     }
@@ -209,7 +226,7 @@ mod real_data_tests {
         assert!(!coverage.data_extra_found);
         assert_eq!(coverage.archives.len(), 1);
         assert!(coverage.archives[0].missing > 0);
-        let text = coverage.problem();
+        let text = coverage.problem(false);
         assert!(text.contains("data_s2526.cpk is missing"), "{text}");
         assert!(text.contains("data_extra.cpk was not found"), "{text}");
     }

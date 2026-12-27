@@ -74,7 +74,8 @@ fn same_player(left: &Transfer, right: &Transfer) -> bool {
     shared || same_player_name(&left.player_name, &right.player_name)
 }
 
-fn same_player_name(left: &str, right: &str) -> bool {
+/// Whether two sources mean the same player, whatever the order of the words.
+pub fn same_player_name(left: &str, right: &str) -> bool {
     let (left, right) = (normalize(left), normalize(right));
     if left.is_empty() || right.is_empty() {
         return false;
@@ -887,6 +888,27 @@ fn events_from_agreeing_corroborators(
     (created, consumed)
 }
 
+/// The routes nobody knows from a dated event, so that only another source can
+/// make something of them.
+pub fn unconfirmed_routes<'a, 'e>(
+    events: impl IntoIterator<Item = &'e Transfer>,
+    corroborators: &'a [Transfer],
+) -> Vec<&'a Transfer> {
+    let mut known: HashMap<String, Vec<&Transfer>> = HashMap::new();
+    for event in events {
+        let name = normalize(&event.player_name);
+        known.entry(name).or_default().push(event);
+    }
+    corroborators
+        .iter()
+        .filter(|route| {
+            let events = known.get(&normalize(&route.player_name));
+            let mut events = events.into_iter().flatten();
+            !events.any(|event| same_destination(event, route))
+        })
+        .collect()
+}
+
 /// Merge complete routes, then reconcile destination-only community signals
 /// and corroborating routes.
 ///
@@ -1225,6 +1247,19 @@ mod tests {
         let result = reconcile(vec![vec![a, b]], vec![], vec![]);
         let ids: HashSet<_> = result.iter().map(|t| t.player_id_fotmob).collect();
         assert_eq!(ids, HashSet::from([Some(101), Some(202)]));
+    }
+
+    #[test]
+    fn a_route_is_unconfirmed_until_an_event_has_the_player_and_the_club() {
+        let events = [route("José Pérez", "A", "FC Example", "2026-08-01")];
+        let routes = [
+            route("Jose Perez", "A", "Example", ""),
+            route("Jose Perez", "Example", "Another City", ""),
+            route("Someone Else", "A", "Example", ""),
+        ];
+        let unconfirmed = unconfirmed_routes(&events, &routes);
+        assert_eq!(unconfirmed, [&routes[1], &routes[2]]);
+        assert_eq!(unconfirmed_routes(&[], &routes).len(), 3);
     }
 
     #[test]

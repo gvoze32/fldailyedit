@@ -103,7 +103,7 @@ impl fmt::Display for DatabaseSource {
 }
 
 /// Where a database may live. Precedence: `explicit` file, then archives below
-/// `game_root` (data_extra.cpk before data_s2526.cpk), then the `configured`
+/// `game_root` (see [`discover::find_game_cpks`]), then the `configured`
 /// file; with no `explicit` and no `game_root` only `configured` is tried.
 #[derive(Debug, Clone, Default)]
 pub struct NativeLocations {
@@ -200,13 +200,23 @@ fn load_from_archives<D: NativeDatabase>(
 }
 
 /// `D` from one archive; a missing member is skipped silently, an unreadable
-/// or invalid one with a warning.
+/// or invalid one with a warning. That of an unreadable archive is the same
+/// for every database.
 fn load_from_archive<D: NativeDatabase>(
     cpk_path: &Path,
     warnings: &mut Vec<String>,
 ) -> Option<Loaded<D>> {
-    let payload = Cpk::open(cpk_path).and_then(|mut cpk| cpk.read_file(D::CPK_MEMBER));
-    let payload = match payload {
+    let mut cpk = match Cpk::open(cpk_path) {
+        Ok(cpk) => cpk,
+        Err(error) => {
+            warnings.push(format!(
+                "Ignoring unreadable game archive {}: {error}",
+                cpk_path.display()
+            ));
+            return None;
+        }
+    };
+    let payload = match cpk.read_file(D::CPK_MEMBER) {
         Ok(payload) => payload,
         Err(CpkError::NotFound(_)) => return None,
         Err(error) => {

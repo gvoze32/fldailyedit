@@ -1,22 +1,32 @@
-//! Moves and releases derived from complete live squad snapshots.
+//! Moves and releases derived from live squad snapshots.
 
 use std::collections::{HashMap, HashSet};
 
+use fl_sources::fotmob::team_page_url;
 use fl_sources::model::{SquadMember, SquadSnapshot, Transfer, TransferType, VerificationStatus};
 
-use super::identity::{
-    IdentityMap, MIN_COMPLETE_SQUAD_MEMBERS, ShirtNumbers, SnapshotIdentities, all_roster_ids,
-    match_snapshot_member, positive,
-};
+use super::identity::{IdentityMap, MIN_SQUAD_MEMBERS, SquadIdentities, positive};
 use super::ports::{ClubIdentity, PlayerMatcher};
+use super::reports::Departures;
 use super::roster_sim::RosterSim;
-use super::skipped::SkippedTransfer;
+use super::skipped::{HeldRelease, SkippedTransfer};
 use super::teams::resolve_snapshot_club;
 use super::types::{MatchedTransfer, Side};
 
 /// A snapshot must confirm at least this share of the current roster before
 /// it may release anyone.
 const MIN_CURRENT_SQUAD_MATCH_RATIO: f64 = 0.75;
+
+/// So many players of the save's roster, and this share of it, show that a
+/// live squad is the club's own, however outdated the save may be. Who is in
+/// it then plays there.
+const MIN_OWN_PLAYERS: usize = 5;
+const MIN_OWN_RATIO: f64 = 0.25;
+
+/// Up to this age (as of today) a player missing from the live squad more
+/// likely is in the academy than gone. Of the game's players aged 16 to 22,
+/// 55% to 14% are missing, of those over 23 a steady 7%.
+const MAX_ACADEMY_AGE: u32 = 23;
 
 /// Quality of one provider snapshot against the current local roster.
 #[derive(Debug, Clone)]
@@ -26,6 +36,9 @@ pub struct SnapshotCoverage<'a> {
     pub team_name: String,
     pub current_player_ids: HashSet<u32>,
     pub snapshot_player_ids: HashSet<u32>,
+    /// The squad is the club's own: its members belong to the club.
+    pub own: bool,
+    /// The save's roster is close to it: whoever is missing has left.
     pub healthy: bool,
 }
 
@@ -43,26 +56,40 @@ impl<'a> CoverageSet<'a> {
     pub fn iter(&self) -> impl Iterator<Item = &SnapshotCoverage<'a>> {
         self.items.iter()
     }
+
+    /// The club of every player whom exactly one live squad has, as far as
+    /// that squad is the club's own. He is there, so the events around him can
+    /// only tell how he came there.
+    pub fn live_clubs(&self, identities: &SquadIdentities) -> HashMap<u32, u32> {
+        let mut clubs: HashMap<u32, Option<u32>> = HashMap::new();
+        for (&club, players) in &identities.live_squad_ids {
+            for &player in players {
+                let only = clubs.entry(player);
+                only.and_modify(|club| *club = None).or_insert(Some(club));
+            }
+        }
+        clubs
+            .into_iter()
+            .filter_map(|(player, club)| Some((player, club?)))
+            .filter(|(_, club)| self.get(*club).is_some_and(|squad| squad.own))
+            .collect()
+    }
 }
 
 /// Classify snapshots before allowing destructive roster reconciliation.
-#[allow(clippy::too_many_arguments)]
 pub fn build_snapshot_roster_coverage<'a>(
     matcher: &dyn PlayerMatcher,
-    threshold: f64,
     sim: &RosterSim,
     club_ids: &HashSet<u32>,
     snapshots: &'a [SquadSnapshot],
-    fotmob_to_pes: &HashMap<i64, u32>,
+    identities: &SquadIdentities,
     club_identity: Option<&dyn ClubIdentity>,
-    team_shirt_numbers: Option<&ShirtNumbers>,
 ) -> CoverageSet<'a> {
     let mut set = CoverageSet::default();
     let mut seen_team_ids: HashSet<u32> = HashSet::new();
-    let all_ids = all_roster_ids(sim.map());
 
     for snapshot in snapshots {
-        if !snapshot.complete || snapshot.members.len() < MIN_COMPLETE_SQUAD_MEMBERS {
+        if snapshot.members.len() < MIN_SQUAD_MEMBERS {
             continue;
         }
         let Some(fotmob_team_id) = positive(Some(snapshot.team_id_fotmob)) else {
@@ -84,37 +111,17 @@ pub fn build_snapshot_roster_coverage<'a>(
             .copied()
             .filter(|&p| p > 0)
             .collect();
-        let mut snapshot_player_ids: HashSet<u32> = HashSet::new();
-        for member in &snapshot.members {
-            let known =
-                positive(member.player_id_fotmob).and_then(|id| fotmob_to_pes.get(&id).copied());
-            if let Some(known) = known
-                && current_ids.contains(&known)
-            {
-                snapshot_player_ids.insert(known);
-                continue;
-            }
-            let found = match_snapshot_member(
-                matcher,
-                member,
-                team_id,
-                sim.map(),
-                threshold,
-                team_shirt_numbers,
-                &all_ids,
-            );
-            if let Some(player_id) = found.id
-                && current_ids.contains(&player_id)
-                && found.confidence >= threshold.max(90.0)
-            {
-                snapshot_player_ids.insert(player_id);
-            }
-        }
+        let live = identities.live_squad_ids.get(&team_id);
+        let snapshot_player_ids: HashSet<u32> = live
+            .map(|live| live.intersection(&current_ids).copied().collect())
+            .unwrap_or_default();
 
-        let minimum_current_matches = MIN_COMPLETE_SQUAD_MEMBERS
-            .max((current_ids.len() as f64 * MIN_CURRENT_SQUAD_MATCH_RATIO).ceil() as usize);
-        let healthy =
-            !current_ids.is_empty() && snapshot_player_ids.len() >= minimum_current_matches;
+        let confirmed = |at_least: usize, ratio: f64| {
+            let share = (current_ids.len() as f64 * ratio).ceil() as usize;
+            snapshot_player_ids.len() >= at_least.max(share)
+        };
+        let own = confirmed(MIN_OWN_PLAYERS, MIN_OWN_RATIO);
+        let healthy = confirmed(MIN_SQUAD_MEMBERS, MIN_CURRENT_SQUAD_MATCH_RATIO);
         if !healthy {
             tracing::warn!(
                 "Skipping roster reconciliation for {} ({team_id}): only {}/{} current roster \
@@ -130,6 +137,7 @@ pub fn build_snapshot_roster_coverage<'a>(
             team_name: snapshot.club_name.clone(),
             current_player_ids: current_ids,
             snapshot_player_ids,
+            own,
             healthy,
         });
     }
@@ -163,7 +171,7 @@ pub fn append_current_squad_moves(
     sim: &mut RosterSim,
     club_ids: &HashSet<u32>,
     identity_map: &IdentityMap<'_>,
-    snapshot_identities: &SnapshotIdentities,
+    snapshot_identities: &SquadIdentities,
     club_identity: Option<&dyn ClubIdentity>,
     coverage: &CoverageSet<'_>,
     skipped: &mut Vec<SkippedTransfer>,
@@ -263,15 +271,13 @@ pub fn append_current_squad_moves(
             continue;
         }
         if current_clubs.len() > 1 {
-            let mut sorted = current_clubs.clone();
-            sorted.sort_unstable();
             let labels: Vec<String> = current_clubs
                 .iter()
                 .map(|&t| team_label(matcher, t))
                 .collect();
             record(
                 "duplicate_registration",
-                &format!("save registers player at {sorted:?}"),
+                &format!("save registers player at {}", labels.join(", ")),
                 &destination_label,
                 &labels,
             );
@@ -288,12 +294,10 @@ pub fn append_current_squad_moves(
             );
             continue;
         };
-        // A complete destination snapshot is sufficient evidence for a
-        // non-destructive registration of a uniquely resolved catalog
-        // player. Stale local academy entries can make the coverage ratio
-        // unhealthy; they must not prevent adding a player absent from every
-        // local roster.
-        if !destination_coverage.healthy
+        // Whoever is in a club's own live squad plays there, however outdated
+        // its roster in the save is. A squad that may be another club's is
+        // enough only to register somebody whom no club has.
+        if !destination_coverage.own
             && !destination_coverage.current_player_ids.is_empty()
             && source_id.is_some()
         {
@@ -309,14 +313,9 @@ pub fn append_current_squad_moves(
             );
             continue;
         }
-
-        // A healthy complete destination snapshot is authoritative for
-        // current membership, even when the player's local source team was
-        // not indexed. Moves stay gated when destination coverage is also
-        // unhealthy.
         if let Some(source) = source_id
             && coverage.get(source).is_none()
-            && !destination_coverage.healthy
+            && !destination_coverage.own
         {
             if uncovered_source_ids.insert(source) {
                 tracing::warn!(
@@ -353,7 +352,7 @@ pub fn append_current_squad_moves(
         }
         seen.insert((player_id, destination_id));
         let (_, raw_team_id, member) = destination_observations[0];
-        let source_url = format!("https://www.fotmob.com/api/data/teams?id={raw_team_id}");
+        let source_url = team_page_url(raw_team_id);
         let transfer = Transfer {
             player_name: member.player_name.clone(),
             from_club: source_name.clone(),
@@ -397,55 +396,74 @@ pub fn append_current_squad_moves(
     }
 }
 
-/// Insert safe releases before shirt updates for healthy snapshots.
+/// Insert safe releases before shirt updates: of whoever is missing from a
+/// healthy snapshot, and of those among the reported `departures`. Only a whole
+/// squad tells who is missing.
+///
+/// Whoever `arrived` at the club lately stays, listed or not. Absence from a
+/// live squad does not always mean that a player left the club either (see
+/// [`HeldRelease`]). Then he stays, and `skipped` says why.
+#[allow(clippy::too_many_arguments)]
 pub fn append_current_squad_releases(
     matched: &mut Vec<MatchedTransfer>,
+    matcher: &dyn PlayerMatcher,
     sim: &RosterSim,
+    identities: &SquadIdentities,
     coverage: &CoverageSet<'_>,
+    arrived: &HashSet<(u32, u32)>,
+    departures: &Departures<'_>,
     player_names: &HashMap<u32, String>,
+    unread_clubs: usize,
+    skipped: &mut Vec<SkippedTransfer>,
 ) {
+    let held = |team_id: u32, player_id: u32, current: &[u32], is_reported: bool| {
+        let age = matcher.player_facts(player_id).age;
+        let undecided = identities.undecided.get(&team_id);
+        if undecided.is_some_and(|players| players.contains(&player_id)) {
+            return Some(HeldRelease::SimilarName);
+        }
+        if let Some(club) = departures.to_unseen(team_id, player_id, current) {
+            return Some(HeldRelease::JoinedUnseen(club));
+        }
+        if is_reported {
+            return None;
+        }
+        let others = identities.other_names.get(&team_id);
+        let other_name = others.and_then(|names| names.get(&player_id));
+        match identities.ages.today(age) {
+            age @ 1..=MAX_ACADEMY_AGE => Some(HeldRelease::Young(age)),
+            _ if other_name.is_some() => other_name.cloned().map(HeldRelease::OtherName),
+            _ if unread_clubs > 0 => Some(HeldRelease::ClubsUnread(unread_clubs)),
+            _ => None,
+        }
+    };
+    // Whoever leaves anyway, now or later.
     let mut released_routes: HashSet<(u32, u32)> = matched
         .iter()
-        .filter(|m| m.is_release())
+        .filter(|m| m.is_release() && (m.skip.is_none() || m.is_awaited()))
         .filter_map(|m| Some((m.player_id?, m.from.team()?)))
         .collect();
-    let mut protected_destination_ids: HashMap<u32, HashSet<u32>> = HashMap::new();
-    for item in matched.iter() {
-        let (Some(player_id), Some(to_team)) = (item.player_id, item.to.team()) else {
-            continue;
-        };
-        if item.is_shirt_update() {
-            continue;
-        }
-        if sim.contains(to_team, player_id) {
-            protected_destination_ids
-                .entry(to_team)
-                .or_default()
-                .insert(player_id);
-        }
-    }
     let mut insert_at = first_shirt_update(matched);
 
-    for item in coverage.iter().filter(|item| item.healthy) {
+    let whole = |item: &&SnapshotCoverage<'_>| item.own && item.snapshot.complete;
+    for item in coverage.iter().filter(whole) {
         let team_id = item.team_id;
-        let current_ids: HashSet<u32> = sim
-            .roster(team_id)
-            .unwrap_or(&[])
+        let current = sim.roster(team_id).unwrap_or(&[]);
+        let listed = identities.live_squad_ids.get(&team_id);
+        let mut leaving: Vec<u32> = current
             .iter()
             .copied()
-            .filter(|&p| p > 0)
-            .collect();
-        let mut leaving: Vec<u32> = current_ids
-            .difference(&item.snapshot_player_ids)
-            .copied()
+            .filter(|player| listed.is_none_or(|listed| !listed.contains(player)))
+            .filter(|&player| player > 0)
             .collect();
         leaving.sort_unstable();
         for player_id in leaving {
-            if released_routes.contains(&(player_id, team_id))
-                || protected_destination_ids
-                    .get(&team_id)
-                    .is_some_and(|p| p.contains(&player_id))
-            {
+            let route = (player_id, team_id);
+            if released_routes.contains(&route) || arrived.contains(&route) {
+                continue;
+            }
+            let reported = departures.of(team_id, player_id, current);
+            if !item.healthy && reported.is_empty() {
                 continue;
             }
             let player_name = player_names
@@ -453,7 +471,15 @@ pub fn append_current_squad_releases(
                 .filter(|name| !name.is_empty())
                 .cloned()
                 .unwrap_or_else(|| format!("Player {player_id}"));
-            let transfer = Transfer {
+            if let Some(held) = held(team_id, player_id, current, !reported.is_empty()) {
+                skipped.push(SkippedTransfer::held_release(
+                    &player_name,
+                    &item.team_name,
+                    held,
+                ));
+                continue;
+            }
+            let mut transfer = Transfer {
                 player_name: player_name.clone(),
                 from_club: item.team_name.clone(),
                 to_club: "Free Agent".to_owned(),
@@ -466,6 +492,11 @@ pub fn append_current_squad_releases(
                 infer_from_current_roster: true,
                 ..Transfer::default()
             };
+            for report in reported {
+                add_missing(&mut transfer.sources, &report.sources);
+                add_missing(&mut transfer.source_urls, &report.source_urls);
+                add_missing(&mut transfer.proof_urls, &report.proof_urls);
+            }
             let mut release = MatchedTransfer::new(transfer);
             release.player_id = Some(player_id);
             release.from = Side::Team(team_id);
@@ -478,4 +509,59 @@ pub fn append_current_squad_releases(
             released_routes.insert((player_id, team_id));
         }
     }
+}
+
+fn add_missing(all: &mut Vec<String>, more: &[String]) {
+    for item in more {
+        if !all.contains(item) {
+            all.push(item.clone());
+        }
+    }
+}
+
+/// Let players go from the club the save has them at. Older news of this run
+/// may have taken one to a club that has let go of him since: he never gets
+/// there. If the live squad of his own club is not known (`is_seen`), he may
+/// be back there, and stays. Returns those players; what the news says about
+/// them is over.
+pub(super) fn release_directly(
+    matched: &mut Vec<MatchedTransfer>,
+    matcher: &dyn PlayerMatcher,
+    saved: &RosterSim,
+    is_seen: impl Fn(u32) -> bool,
+    skipped: &mut Vec<SkippedTransfer>,
+) -> HashSet<u32> {
+    let mut gone: HashSet<u32> = HashSet::new();
+    matched.retain_mut(|item| {
+        let (Some(player_id), Some(club)) = (item.player_id, item.from.team()) else {
+            return true;
+        };
+        if item.transfer.transfer_type != TransferType::SquadRelease {
+            return true;
+        }
+        match *saved.clubs_of(player_id) {
+            [] => {
+                gone.insert(player_id);
+                false
+            }
+            [at] if at != club => {
+                gone.insert(player_id);
+                let name = team_label(matcher, at);
+                if !is_seen(at) {
+                    let held = HeldRelease::OwnClubUnseen(team_label(matcher, club));
+                    let player = &item.matched_player_name;
+                    skipped.push(SkippedTransfer::held_release(player, &name, held));
+                    return false;
+                }
+                item.from = Side::Team(at);
+                item.matched_from_team.clone_from(&name);
+                item.transfer.from_club.clone_from(&name);
+                item.transfer.from_club_full_name = name;
+                item.transfer.from_club_id_fotmob = None;
+                true
+            }
+            _ => true,
+        }
+    });
+    gone
 }

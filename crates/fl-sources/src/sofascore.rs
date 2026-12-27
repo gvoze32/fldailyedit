@@ -11,11 +11,9 @@
 //! events from stronger sources and never creates any, so losing it is safe.
 
 use std::collections::HashSet;
-use std::sync::LazyLock;
 use std::time::Duration;
 
 use chrono::NaiveDate;
-use regex::Regex;
 use serde_json::{Map, Value, json};
 
 use crate::dates::{
@@ -24,6 +22,7 @@ use crate::dates::{
 };
 use crate::http::{HttpClient, Request, RetryPolicy};
 use crate::model::{Transfer, TransferType, VerificationStatus};
+use crate::next_data::page_props;
 use crate::supplemental::{SourceError, clean, clean_value, or_value, reader_url};
 use fl_text::{club_key_narrow as club_key, normalize_alnum as normalize};
 
@@ -64,11 +63,6 @@ const JINA_HEADERS: [(&str, &str); 2] = [
     ),
     ("X-Respond-With", "html"),
 ];
-
-static NEXT_DATA: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r#"(?is)<script\b[^>]*\bid=["']__NEXT_DATA__["'][^>]*>(.*?)</script>"#)
-        .expect("next data pattern")
-});
 
 /// Numeric transfer-type codes used by the API.
 fn type_by_number(code: i64) -> Option<(TransferType, bool)> {
@@ -275,22 +269,10 @@ pub fn parse_sofascore_transfer_payload(
     transfers
 }
 
-/// Next.js page props of a rendered page.
-fn next_page_props(page_html: &str) -> Option<Map<String, Value>> {
-    let raw = NEXT_DATA.captures(page_html)?[1].trim().to_owned();
-    let next_data: Value = serde_json::from_str(&raw)
-        .or_else(|_| serde_json::from_str(&html_escape::decode_html_entities(&raw)))
-        .ok()?;
-    match next_data.get("props")?.get("pageProps")? {
-        Value::Object(props) => Some(props.clone()),
-        _ => None,
-    }
-}
-
 /// `{"transfers": [...]}` extracted from a rendered Sofascore page, or `None`
 /// when the page carries no recognizable transfer data.
 pub fn global_transfer_payload(page_html: &str) -> Option<Value> {
-    let page_props = next_page_props(page_html)?;
+    let page_props = page_props(page_html)?;
     let fallback = page_props.get("fallbackData");
     let recognized = matches!(fallback, Some(Value::Array(_) | Value::Object(_)));
     let containers: Vec<&Value> = match fallback {
@@ -408,7 +390,7 @@ async fn fetch_candidate(client: &HttpClient, url: &str, jina: bool) -> Result<V
 /// Fetch the global transfer payload from the first place that serves it.
 async fn fetch_transfer_page_payload(client: &HttpClient) -> Result<Value, SourceError> {
     let jina_url = reader_url(SOFASCORE_TRANSFER_PAGE_URL);
-    let mut errors = Vec::new();
+    let mut last_error = String::new();
     for candidate in &CANDIDATES {
         let url = if candidate.jina {
             jina_url.as_str()
@@ -419,15 +401,14 @@ async fn fetch_transfer_page_payload(client: &HttpClient) -> Result<Value, Sourc
             match fetch_candidate(client, url, candidate.jina).await {
                 Ok(payload) => return Ok(payload),
                 Err(message) => {
-                    let message: String = message.chars().take(160).collect();
-                    errors.push(format!("{url} attempt {}: {message}", attempt + 1));
+                    tracing::warn!(url, attempt = attempt + 1, "Sofascore: {message}");
+                    last_error = message;
                 }
             }
         }
     }
     Err(SourceError::Unavailable(format!(
-        "Sofascore transfer page unavailable: {}",
-        errors.join("; ")
+        "none of its addresses showed the transfers (the last one: {last_error})"
     )))
 }
 

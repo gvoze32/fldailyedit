@@ -7,6 +7,7 @@ pub mod http;
 pub mod leagues;
 mod lenient;
 pub mod model;
+mod next_data;
 pub mod reconcile;
 pub mod soccerway;
 pub mod sofascore;

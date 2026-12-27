@@ -118,7 +118,7 @@ pub fn build_superseded_loan_sources(
         let (Some(player_id), Side::Team(from)) = (item.player_id, item.from) else {
             continue;
         };
-        let Some(date) = parse_iso_datetime(&item.transfer.date) else {
+        let Some(date) = parse_iso_datetime(item.transfer.effective_date()) else {
             continue;
         };
         if item.to.is_unresolved() || !item.is_loan() {
@@ -136,7 +136,7 @@ pub fn build_superseded_loan_sources(
             let (Some(player_id), Side::Team(to)) = (item.player_id, item.to) else {
                 return HashSet::new();
             };
-            let Some(date) = parse_iso_datetime(&item.transfer.date) else {
+            let Some(date) = parse_iso_datetime(item.transfer.effective_date()) else {
                 return HashSet::new();
             };
             let loans = prior_loans.get(&player_id).map_or(&[][..], Vec::as_slice);
@@ -251,6 +251,8 @@ pub struct RosterPlanInput<'a> {
     /// Club rosters as 40 slots (0 = empty), table order. Teams outside
     /// `club_ids` are ignored.
     pub teams: &'a [(u32, Vec<u32>)],
+    /// What the save calls its clubs.
+    pub team_names: &'a HashMap<u32, String>,
     pub club_ids: &'a HashSet<u32>,
     pub overflow: &'a dyn OverflowSelector,
     /// Per match, clubs besides the named source that may authorize a move.
@@ -259,8 +261,14 @@ pub struct RosterPlanInput<'a> {
     /// (see [`build_already_applied`]).
     pub already_applied: &'a [bool],
     pub allow_overflow_release: bool,
-    /// Each save club's complete live squad.
+    /// Each save club's live squad.
     pub live_squad_ids: &'a HashMap<u32, HashSet<u32>>,
+    /// Where the live squads show players to be: at the one club that has
+    /// them, or at none any more.
+    pub whereabouts: &'a HashMap<u32, Option<u32>>,
+    /// Save clubs whose live squad was not seen this time: nobody leaves them
+    /// to make room, since nothing says who still plays there.
+    pub unread_clubs: &'a HashSet<u32>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -274,7 +282,6 @@ pub struct RosterPlanOutput {
 struct Planner<'a> {
     input: &'a RosterPlanInput<'a>,
     sim: RosterSim,
-    team_names: HashMap<u32, String>,
     /// Per player: `(match index, club)` of later events proving where he
     /// went — an event leaving club X, or a live shirt observation at X.
     later_evidence: HashMap<u32, Vec<(usize, u32)>>,
@@ -287,9 +294,9 @@ struct Planner<'a> {
     /// displaces them, whether this plan moves them in or they already sit
     /// there (a `noop`).
     feed_members: HashMap<u32, HashSet<u32>>,
-    /// Players a later plan step releases from a club. A full club drops one
-    /// of them before any player the club still wants.
-    pending_releases: HashMap<u32, HashSet<u32>>,
+    /// Per player whom a live squad has: the index of the last event that takes
+    /// him there. His other events are over and done with.
+    arrivals: HashMap<u32, usize>,
 }
 
 impl<'a> Planner<'a> {
@@ -303,21 +310,8 @@ impl<'a> Planner<'a> {
                 .cloned(),
             input.club_ids,
         );
-        let mut team_names: HashMap<u32, String> = HashMap::new();
-        for item in input.matches {
-            for (side, name) in [
-                (item.from, &item.matched_from_team),
-                (item.to, &item.matched_to_team),
-            ] {
-                if let Side::Team(team_id) = side
-                    && !name.is_empty()
-                {
-                    team_names.entry(team_id).or_insert_with(|| name.clone());
-                }
-            }
-        }
+        let mut arrivals: HashMap<u32, usize> = HashMap::new();
         let mut later_evidence: HashMap<u32, Vec<(usize, u32)>> = HashMap::new();
-        let mut pending_releases: HashMap<u32, HashSet<u32>> = HashMap::new();
         let mut last_applied: HashMap<u32, usize> = HashMap::new();
         let mut last_destination: HashMap<u32, Option<u32>> = HashMap::new();
         for (index, item) in input.matches.iter().enumerate() {
@@ -330,7 +324,15 @@ impl<'a> Planner<'a> {
                 && item.is_fully_matched()
                 && !item.is_shirt_update()
             {
-                last_destination.insert(player_id, item.to.team());
+                match input.whereabouts.get(&player_id) {
+                    None => {
+                        last_destination.insert(player_id, item.to.team());
+                    }
+                    Some(&Some(club)) if item.to == Side::Team(club) => {
+                        arrivals.insert(player_id, index);
+                    }
+                    Some(_) => {}
+                }
             }
             if let Some(player_id) = item.player_id
                 && item.is_fully_matched()
@@ -347,11 +349,6 @@ impl<'a> Planner<'a> {
                         .push((index, team_id));
                 }
             }
-            if item.is_release()
-                && let (Some(player_id), Side::Team(from)) = (item.player_id, item.from)
-            {
-                pending_releases.entry(from).or_default().insert(player_id);
-            }
         }
         let mut feed_members: HashMap<u32, HashSet<u32>> = HashMap::new();
         for (player_id, destination) in last_destination {
@@ -362,17 +359,29 @@ impl<'a> Planner<'a> {
         Self {
             input,
             sim,
-            team_names,
             later_evidence,
             last_applied,
             transferred_in_plan: HashSet::new(),
             feed_members,
-            pending_releases,
+            arrivals,
         }
     }
 
+    /// The live squads tell where the player is, and this event is not what
+    /// brings him there: he has been through it already, or is back from it.
+    /// Leaving a club whose live squad misses him is no such event.
+    fn is_over(&self, index: usize, item: &MatchedTransfer) -> bool {
+        let Some(player_id) = item.player_id else {
+            return false;
+        };
+        !item.is_shirt_update()
+            && item.transfer.transfer_type != TransferType::SquadRelease
+            && self.input.whereabouts.contains_key(&player_id)
+            && self.arrivals.get(&player_id) != Some(&index)
+    }
+
     fn team_label(&self, team_id: u32) -> String {
-        match self.team_names.get(&team_id) {
+        match self.input.team_names.get(&team_id) {
             Some(name) => format!("{name} ({team_id})"),
             None => format!("club {team_id}"),
         }
@@ -417,36 +426,26 @@ impl<'a> Planner<'a> {
         if let Some(live) = self.input.live_squad_ids.get(&team_id) {
             live_protected.extend(live.intersection(&roster_ids));
         }
-        let releasable: HashSet<u32> = self
-            .pending_releases
-            .get(&team_id)
-            .into_iter()
-            .flatten()
-            .copied()
-            .filter(|player| {
-                roster_ids.contains(player)
-                    && *player != incoming
-                    && !live_protected.contains(player)
-                    && self.sim.clubs_of(*player) == [team_id]
-            })
-            .collect();
         let overflow = self.input.overflow;
-        if !releasable.is_empty() {
-            let mut protected = live_protected.clone();
-            protected.extend(roster_ids.difference(&releasable));
-            let candidate = overflow.find_candidate(team_id, incoming, roster, &protected);
-            if let Some(candidate) = candidate.filter(|c| releasable.contains(c)) {
-                return (Some(candidate), protected);
-            }
-        }
         let candidate = overflow.find_candidate(team_id, incoming, roster, &live_protected);
         (candidate.filter(|&c| c != 0), live_protected)
     }
 
-    /// Simulate one match; `None` means deferred for the roster minimum.
-    fn plan_match(&mut self, index: usize, may_defer: bool) -> Option<PlannedRosterAction> {
+    /// Simulate one match. `None`: it waits, because a club would get too
+    /// small or is full, and other steps may change that.
+    fn plan_match(&mut self, index: usize, may_wait: bool) -> Option<PlannedRosterAction> {
         let input = self.input;
         let item = &input.matches[index];
+        if !item.is_awaited() && self.is_over(index, item) {
+            let current = item
+                .player_id
+                .and_then(|player| self.sim.clubs_of(player).first().copied());
+            return Some(PlannedRosterAction::new(
+                item.clone(),
+                RosterAction::Noop,
+                current,
+            ));
+        }
         if !item.is_fully_matched() {
             let (reason, detail) = match &item.skip {
                 Some(skip) => (skip.reason.clone(), skip.detail.clone()),
@@ -488,13 +487,14 @@ impl<'a> Planner<'a> {
         // on since (a later link of his chain, a loan return, an overflow
         // release). Applying it again would shuttle him back through the old
         // clubs or re-add a player an earlier run had to release, so a rerun
-        // would never settle.
-        let applied_before = input.already_applied.get(index).copied().unwrap_or(false)
-            || (!item.is_shirt_update()
-                && self
-                    .last_applied
-                    .get(&player_id)
-                    .is_some_and(|&last| last > index));
+        // would never settle. Where the live squads have him counts for more.
+        let applied_before = !input.whereabouts.contains_key(&player_id)
+            && (input.already_applied.get(index).copied().unwrap_or(false)
+                || (!item.is_shirt_update()
+                    && self
+                        .last_applied
+                        .get(&player_id)
+                        .is_some_and(|&last| last > index)));
         let (decided, reason) = if applied_before {
             (RosterAction::Noop, "")
         } else {
@@ -525,7 +525,7 @@ impl<'a> Planner<'a> {
             && self.sim.has_team(current)
             && self.sim.occupied(current) <= MIN_CLUB_ROSTER_SIZE
         {
-            if may_defer {
+            if may_wait {
                 return None;
             }
             action.action = RosterAction::Skip;
@@ -552,7 +552,10 @@ impl<'a> Planner<'a> {
                     action.reason = "destination_roster_missing".to_owned();
                 }
                 Some(destination) if !self.sim.has_hole(destination) => {
-                    if !input.allow_overflow_release {
+                    if may_wait {
+                        return None;
+                    }
+                    if !input.allow_overflow_release || input.unread_clubs.contains(&destination) {
                         action.action = RosterAction::Skip;
                         action.reason = "destination_roster_full".to_owned();
                     } else {
@@ -612,61 +615,41 @@ impl<'a> Planner<'a> {
 /// A move whose named source disagrees with the save is reconciled from the
 /// player's actual club when the destination's live squad, a later event from
 /// the destination, or an earlier loan proves where he belongs. A departure
-/// that would leave a club below the roster minimum is deferred to the end of
-/// the plan and applied only if the plan backfilled the club. Every skipped
-/// action is recorded in the output's `skipped` rows.
+/// that would leave a club too small waits until others have joined it, and an
+/// arrival at a full club until others have left. What still waits at the end
+/// is refused or makes room for itself. Every skipped action is recorded in
+/// the output's `skipped` rows.
 pub fn plan_roster_actions(input: &RosterPlanInput<'_>) -> RosterPlanOutput {
     let mut planner = Planner::new(input);
     let mut planned: Vec<PlannedRosterAction> = Vec::new();
 
-    // Matches waiting for the roster minimum, in order; a deferred player's
-    // later events wait too so his own history stays chronological.
-    let mut deferred: Vec<usize> = Vec::new();
-    let mut deferred_players: HashSet<Option<u32>> = HashSet::new();
-    for (index, item) in input.matches.iter().enumerate() {
-        if item.is_release()
-            && let (Side::Team(from), Some(player_id)) = (item.from, item.player_id)
-            && let Some(players) = planner.pending_releases.get_mut(&from)
-        {
-            players.remove(&player_id);
-        }
-        if item.player_id.is_some() && deferred_players.contains(&item.player_id) {
-            deferred.push(index);
-            continue;
-        }
-        match planner.plan_match(index, true) {
-            Some(action) => planned.push(action),
-            None => {
-                deferred.push(index);
-                deferred_players.insert(item.player_id);
-            }
-        }
-    }
-
-    while !deferred.is_empty() {
+    let (shirts, mut open): (Vec<usize>, Vec<usize>) =
+        (0..input.matches.len()).partition(|&index| input.matches[index].is_shirt_update());
+    while !open.is_empty() {
         let mut waiting: Vec<usize> = Vec::new();
-        let mut blocked_players: HashSet<Option<u32>> = HashSet::new();
-        for &index in &deferred {
+        let mut waiting_players: HashSet<Option<u32>> = HashSet::new();
+        for &index in &open {
             let player = input.matches[index].player_id;
-            if blocked_players.contains(&player) {
-                waiting.push(index);
-                continue;
-            }
-            match planner.plan_match(index, true) {
+            // What happened to one player stays in order.
+            let action = (!waiting_players.contains(&player))
+                .then(|| planner.plan_match(index, true))
+                .flatten();
+            match action {
                 Some(action) => planned.push(action),
                 None => {
                     waiting.push(index);
-                    blocked_players.insert(player);
+                    waiting_players.insert(player);
                 }
             }
         }
-        if waiting.len() == deferred.len() {
-            for index in waiting {
-                planned.extend(planner.plan_match(index, false));
-            }
-            break;
+        if waiting.len() == open.len() {
+            // Nobody gives way, so the first one goes ahead as things are.
+            planned.extend(planner.plan_match(waiting.remove(0), false));
         }
-        deferred = waiting;
+        open = waiting;
+    }
+    for index in shirts {
+        planned.extend(planner.plan_match(index, false));
     }
 
     let skipped = planned

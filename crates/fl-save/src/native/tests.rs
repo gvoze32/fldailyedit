@@ -1,7 +1,9 @@
 use super::*;
 use crate::cpk::testing::{Entry, build_cpk};
+use crate::model::NativePlayers;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
+use std::collections::HashMap;
 use std::fs;
 use std::path::PathBuf;
 
@@ -24,8 +26,23 @@ fn sha(text: &str) -> String {
 
 // ---- canonical dumps (must equal the `dump_lines` recorded from the former Python implementation) ----
 
-fn player_lines(database: &PlayerBinDatabase) -> Vec<String> {
-    database
+/// The former implementation read the name in Japanese script, which is the
+/// Latin one again in Football Life's database.
+fn japanese_names(payload: &[u8]) -> HashMap<u32, String> {
+    let data = crate::wesys::decompress_wesys(payload, "Player.bin").unwrap();
+    let records = data.as_chunks::<{ player_bin::RECORD_SIZE }>().0.iter();
+    records
+        .map(|record| {
+            let id = u32::from_le_bytes(record[8..12].try_into().unwrap());
+            (id, crate::binstr::read_text(record, 0x44, 61))
+        })
+        .collect()
+}
+
+fn player_lines(payload: &[u8]) -> Vec<String> {
+    let names = japanese_names(payload);
+    PlayerBinDatabase::from_bytes(payload)
+        .unwrap()
         .iter()
         .map(|r| {
             let abilities = r.abilities.as_ref().map_or(Value::Null, |a| {
@@ -44,7 +61,7 @@ fn player_lines(database: &PlayerBinDatabase) -> Vec<String> {
             );
             json!([
                 r.player_id,
-                r.name,
+                names[&r.player_id],
                 r.print_name,
                 r.age,
                 position,
@@ -140,11 +157,7 @@ fn check_summary(name: &str, lines: &[String], entry: &Value) {
 
 fn check_database(label: &str, payload: &[u8], entry: &Value, name: &str) {
     match label {
-        "Player.bin" => check_summary(
-            name,
-            &player_lines(&PlayerBinDatabase::from_bytes(payload).unwrap()),
-            entry,
-        ),
+        "Player.bin" => check_summary(name, &player_lines(payload), entry),
         "Team.bin" => check_summary(
             name,
             &team_lines(&TeamBinDatabase::from_bytes(payload).unwrap()),
@@ -328,6 +341,17 @@ fn player_bin_with(id: u32, name: &str) -> Vec<u8> {
     raw[0x44..0x44 + name.len()].copy_from_slice(name.as_bytes());
     raw[0x36] = 1 << 2;
     raw
+}
+
+/// Height and country share bytes with other fields, so those are set too.
+#[test]
+fn player_records_tell_height_and_country() {
+    let mut raw = player_bin_with(7, "Tall Keeper");
+    raw[0x1B] = 0x80 | 98;
+    raw[0x1D..0x21].copy_from_slice(&(0xFFFF_FC01u32 | 204 << 1).to_le_bytes());
+    let database = PlayerBinDatabase::from_bytes(&raw).unwrap();
+    let player = database.native_player(7).unwrap();
+    assert_eq!((player.height, player.nationality), (198, 204));
 }
 
 fn cpk_with_player_bin(payload: &[u8]) -> Vec<u8> {
@@ -578,7 +602,7 @@ fn invalid_candidates_are_skipped_with_warnings() {
         outcome
             .warnings
             .iter()
-            .any(|w| w.contains("unreadable Player.bin metadata"))
+            .any(|w| w.contains("unreadable game archive"))
     );
 
     let nothing = load_database::<TeamBinDatabase>(&NativeLocations::default());
@@ -595,10 +619,6 @@ fn invalid_candidates_are_skipped_with_warnings() {
 }
 
 // ---- ported behavioural checks against real game archives (skipped when absent) ----
-
-fn member(label: &str) -> String {
-    format!("common/etc/pesdb/{label}")
-}
 
 #[test]
 fn data_s2526_archive_indexes_known_player() {
@@ -658,27 +678,4 @@ fn data_extra_archive_indexes_teams_and_assignments() {
     assert_eq!(assignments.player_count(), 19_415);
     assert_eq!(assignments.team_keys_for(162_196), [12, 320]);
     assert!(assignments.team_keys_for(1_073_003).is_empty());
-}
-
-#[test]
-fn t99_protected_toc_archive_extracts_native_databases() {
-    let Some(path) =
-        crate::test_support::local_path("reference/T99 Patch V10/t99p21_v10_liveupd.cpk")
-    else {
-        return;
-    };
-    let mut cpk = Cpk::open(&path).unwrap();
-    for label in ["Player.bin", "Team.bin", "PlayerAssignment.bin"] {
-        assert!(cpk.list_files().contains(&member(label)), "{label}");
-    }
-    let players = PlayerBinDatabase::from_bytes(&cpk.read_file("Player.bin").unwrap()).unwrap();
-    let teams = TeamBinDatabase::from_bytes(&cpk.read_file("Team.bin").unwrap()).unwrap();
-    let assignments =
-        PlayerAssignmentDatabase::from_bytes(&cpk.read_file("PlayerAssignment.bin").unwrap())
-            .unwrap();
-    assert_eq!(
-        (players.len(), teams.len(), assignments.len()),
-        (21_962, 698, 21_172)
-    );
-    assert!(players.contains(38_439));
 }

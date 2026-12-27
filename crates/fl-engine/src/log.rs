@@ -4,6 +4,7 @@
 //! raw non-ASCII characters and shortest round-trip floats; this keeps the
 //! established log format.
 
+use std::collections::HashMap;
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
 use std::path::PathBuf;
@@ -94,10 +95,16 @@ pub struct LogRecord {
     pub proof_urls: Vec<String>,
     #[serde(default = "empty_object")]
     pub native_metadata: Value,
-    /// Written by a run that did not check transfers (it updated only other
-    /// parts of the save). The auto transfer window ignores such records.
+    /// Written by a run that did not check every transfer since the last one:
+    /// it updated only other parts of the save, or looked at some clubs or some
+    /// months only. The auto transfer window ignores such records.
     #[serde(default, skip_serializing_if = "is_false")]
     pub window_neutral: bool,
+    /// The timestamp of the last update the save showed, empty if none, when
+    /// this one was made on a save that did not show later ones. They count no
+    /// more.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub follows: Option<String>,
 }
 
 impl LogRecord {
@@ -139,6 +146,69 @@ impl LogRecord {
     pub(crate) fn previous_captain_player_id(&self) -> Option<&Value> {
         self.native_metadata.get("previous_captain_player_id")
     }
+}
+
+/// `transfer_type` of a player a full club let go of to make room.
+pub const MADE_ROOM: &str = "made_room";
+/// Key of the signing's name in the metadata of such a record.
+pub const MADE_ROOM_FOR: &str = "made_room_for";
+
+/// Drop the records of the last updates if the save does not show them, going
+/// by the clubs each player is at. Returns whether any were dropped.
+///
+/// After a backup was restored, or another save put in its place, the save
+/// lacks what those updates did. Their records would keep the same events from
+/// being applied again, and the app from looking for older ones.
+pub fn forget_undone_updates(records: &mut Vec<LogRecord>, clubs: &HashMap<u32, Vec<u32>>) -> bool {
+    forget_replaced_updates(records);
+    let mut end = records.len();
+    let mut start = records.len();
+    for update in records.chunk_by(|a, b| a.timestamp == b.timestamp).rev() {
+        start -= update.len();
+        match is_visible(update, clubs) {
+            Some(true) => break,
+            Some(false) => end = start,
+            None => {}
+        }
+    }
+    let undone = end < records.len();
+    records.truncate(end);
+    undone
+}
+
+/// Drop the records of updates that had been undone when a later one was made.
+fn forget_replaced_updates(records: &mut Vec<LogRecord>) {
+    let mut kept: Vec<&[LogRecord]> = Vec::new();
+    let mut last_shown: Option<&str> = None;
+    for update in records.chunk_by(|a, b| a.timestamp == b.timestamp).rev() {
+        if last_shown.is_some_and(|last| update[0].timestamp != last) {
+            continue;
+        }
+        kept.push(update);
+        last_shown = update[0].follows.as_deref();
+    }
+    let kept: Vec<LogRecord> = kept.into_iter().rev().flatten().cloned().collect();
+    *records = kept;
+}
+
+/// Whether most players of an update are where it left them; `None` if it
+/// moved nobody.
+fn is_visible(update: &[LogRecord], clubs: &HashMap<u32, Vec<u32>>) -> Option<bool> {
+    let moves = update.iter().filter(|record| {
+        !record.dry_run && !record.is_shirt_number_update() && !record.is_captain_update()
+    });
+    let left_at: HashMap<u32, u32> = moves
+        .map(|record| (record.player_id, record.to_team_id))
+        .collect();
+    let still_there = left_at.iter().filter(|&(player, &club)| {
+        let now = clubs.get(player).map_or(&[][..], Vec::as_slice);
+        match club {
+            0 => now.is_empty(),
+            club => now == [club],
+        }
+    });
+    let still_there = still_there.count();
+    (!left_at.is_empty()).then_some(still_there * 2 >= left_at.len())
 }
 
 /// Append-only JSONL audit log.
@@ -503,7 +573,94 @@ mod tests {
             proof_urls: Vec::new(),
             native_metadata: empty_object(),
             window_neutral: false,
+            follows: None,
         }
+    }
+
+    #[test]
+    fn updates_that_were_undone_are_forgotten() {
+        // (day, player, club he was left at: 0 for none)
+        let records = |moves: &[(u32, u32, u32)]| -> Vec<LogRecord> {
+            let mut records = Vec::new();
+            for &(day, player_id, to_team_id) in moves {
+                let mut moved = record("P", if to_team_id == 0 { "released" } else { "loan" });
+                moved.timestamp = format!("2026-10-{day:02}T10:00:00+00:00");
+                moved.player_id = player_id;
+                moved.to_team_id = to_team_id;
+                records.push(moved);
+            }
+            records
+        };
+        // Players 1..=4 at clubs 11..=14, player 5 at none.
+        let clubs: HashMap<u32, Vec<u32>> = (1..=4).map(|id| (id, vec![10 + id])).collect();
+        let days = |mut records: Vec<LogRecord>| {
+            let count = records.len();
+            let undone = forget_undone_updates(&mut records, &clubs);
+            assert_eq!(undone, records.len() < count);
+            let mut days: Vec<_> = records
+                .iter()
+                .map(|r| r.timestamp[8..10].to_owned())
+                .collect();
+            days.dedup();
+            days.join(" ")
+        };
+        assert_eq!(days(Vec::new()), "");
+        // The save shows both; where a player went first does not matter.
+        assert_eq!(
+            days(records(&[(1, 1, 11), (2, 2, 11), (2, 2, 12), (2, 5, 0)])),
+            "01 02"
+        );
+        // The second was undone, or both.
+        assert_eq!(days(records(&[(1, 1, 11), (2, 2, 11), (2, 5, 14)])), "01");
+        assert_eq!(days(records(&[(1, 1, 12), (2, 2, 11)])), "");
+        // A few players the user has moved since prove nothing.
+        assert_eq!(
+            days(records(&[(1, 1, 11), (1, 2, 12), (1, 3, 11), (1, 4, 11)])),
+            "01"
+        );
+        // An update that moved nobody follows the one before it.
+        let mut shirts = record("P", "shirt_number_update");
+        shirts.timestamp = "2026-10-03T10:00:00+00:00".to_owned();
+        for (moves, expected) in [
+            (&[(1, 1, 11)][..], "01 03"),
+            (&[(1, 1, 12)], ""),
+            (&[], "03"),
+        ] {
+            let mut all = records(moves);
+            all.push(shirts.clone());
+            assert_eq!(days(all), expected);
+        }
+    }
+
+    #[test]
+    fn updates_undone_before_a_later_one_stay_forgotten() {
+        let update = |day: u32, follows: Option<&str>| {
+            let mut moved = record("P", "loan");
+            moved.timestamp = format!("2026-10-{day:02}");
+            moved.follows = follows.map(str::to_owned);
+            [moved.clone(), moved]
+        };
+        let days = |updates: &[[LogRecord; 2]]| {
+            let mut records = updates.concat();
+            forget_replaced_updates(&mut records);
+            records.dedup_by(|a, b| a.timestamp == b.timestamp);
+            let days: Vec<&str> = records.iter().map(|r| &r.timestamp[8..]).collect();
+            days.join(" ")
+        };
+        let (first, second) = (update(1, None), update(2, None));
+        let all = [first, second, update(3, None)];
+        assert_eq!(days(&all), "01 02 03");
+        // The third was made after the second had been undone, and the fourth.
+        let [first, second, _] = all;
+        let third = update(3, Some("2026-10-01"));
+        let mut all = vec![first, second, third, update(4, None)];
+        assert_eq!(days(&all), "01 03 04");
+        all.push(update(5, Some("2026-10-03")));
+        assert_eq!(days(&all), "01 03 05");
+        // Nothing was left of any.
+        all.push(update(6, Some("")));
+        assert_eq!(days(&all), "06");
+        assert_eq!(days(&[]), "");
     }
 
     #[test]

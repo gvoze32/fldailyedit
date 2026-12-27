@@ -1014,10 +1014,9 @@ mod tests {
                 self.0.get(&id).map(|&position| NativePlayer {
                     player_id: id,
                     name: "n",
-                    print_name: "",
                     position,
                     age: 20,
-                    abilities: None,
+                    ..NativePlayer::default()
                 })
             }
         }

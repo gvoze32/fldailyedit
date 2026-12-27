@@ -62,7 +62,8 @@ pub fn error_copy(code: ErrorCode, stage: Option<Stage>) -> ErrorCopy {
             explanation: "The app could not read the player and club lists from your game, or they do not belong to this save.",
             next_steps: &[
                 "Choose the folder where the game you play is installed (the one that contains the download folder).",
-                "If data_extra.cpk is missing from its download folder, install the latest Football Life update there.",
+                "Football Life: if data_extra.cpk is missing from its download folder, install the latest update there.",
+                "PES 2021: install the latest data pack.",
             ],
             needs_game_folder: true,
             save_untouched: true,

@@ -3,7 +3,7 @@
 use std::collections::{HashMap, HashSet};
 
 use chrono::NaiveDate;
-use fl_sources::model::{ScrapeResult, Transfer, TransferType, VerificationStatus};
+use fl_sources::model::{ScrapeResult, SquadMember, Transfer, TransferType, VerificationStatus};
 
 use super::support::*;
 use crate::matcher::PlayerAttrs;
@@ -34,8 +34,8 @@ fn no_superseded(count: usize) -> Vec<HashSet<u32>> {
 fn attrs(position: &str, age: u32) -> PlayerAttrs {
     PlayerAttrs {
         position: position.to_owned(),
-        nationality: String::new(),
         age,
+        ..PlayerAttrs::default()
     }
 }
 
@@ -314,6 +314,7 @@ fn weak_unvalidated_club_name_is_unresolved_never_a_release() {
         bindings: vec![(111, 10)],
         names,
         matcher: Some(&m),
+        ..FakeIdentity::default()
     };
     let mut run = MatchRun::new(
         &m,
@@ -423,7 +424,11 @@ fn stateful_matching_moves_unique_current_squad_registration() {
 #[test]
 fn stateful_matching_rejects_stale_provider_identity_with_conflicting_metadata() {
     let m = matcher_with_attrs(
-        &[("Brian Arias", 90158)],
+        &[
+            ("Brian Arias", 90158),
+            ("Brian Fernández", 90159),
+            ("Brian Rodríguez", 90160),
+        ],
         HashMap::from([(90158, attrs("CB", 19))]),
         &[("Old FC", 10), ("New FC", 20)],
     );
@@ -474,6 +479,106 @@ fn stateful_matching_rejects_same_name_player_from_another_age_group() {
 
     assert_eq!(out.matched[0].player_id, None);
     assert!(!out.matched[0].is_fully_matched());
+}
+
+/// A live squad tells who its members are. If the save does not have one of
+/// them, news of him are not about his namesake.
+#[test]
+fn news_of_somebody_the_save_does_not_have_are_not_about_his_namesake() {
+    let m = matcher_with_attrs(
+        &[("Jonathan Silva", 60061)],
+        HashMap::from([(60061, attrs("LB", 31))]),
+        &[("Mantova", 4379)],
+    );
+    let bound = identity(&[(6494, 4379)], Some(&m));
+    let mut run = MatchRun::new(&m, vec![(4379, vec![])], &[4379]);
+    run.identity = Some(&bound);
+    let news = Transfer {
+        player_id_fotmob: Some(1184537),
+        to_club_id_fotmob: Some(6494),
+        position: "LB".to_owned(),
+        ..transfer("Jonathan Silva", "Torino", "Mantova")
+    };
+    run.transfers = vec![dated(news, "2026-08-20", TransferType::Transfer)];
+    let player = |run: &MatchRun<'_>| run.run().matched[0].player_id;
+    assert_eq!(player(&run), Some(60061), "nothing else is known");
+
+    let younger = SquadMember {
+        age: 22,
+        position: "LB".to_owned(),
+        ..member("Jonathan Silva", Some(1184537))
+    };
+    let others = (1..=11).map(|id| member(&format!("Someone Else{id}"), Some(id)));
+    let members = others.chain([younger]).collect();
+    run.snapshots = vec![snapshot("Mantova", 6494, members)];
+    assert_eq!(player(&run), None);
+}
+
+/// The news says little about a player, so at his new club nobody but one of
+/// his whole name is him, and of two at his old club neither.
+#[test]
+fn news_name_one_player_at_the_two_clubs() {
+    let known = |height: u32| PlayerAttrs {
+        height,
+        ..attrs("CB", 24)
+    };
+    let m = matcher_with_attrs(
+        &[
+            ("Maicon Roque", 1),
+            ("Leonai Souza", 2),
+            ("João Pedro", 3),
+            ("João Pedro", 4),
+        ],
+        HashMap::from([(1, known(188)), (2, known(181))]),
+        &[("Old FC", 10), ("New FC", 20)],
+    );
+    let found = |name: &str, old: &[u32], new: &[u32]| {
+        let teams = vec![(10, old.to_vec()), (20, new.to_vec())];
+        let mut run = MatchRun::new(&m, teams, &[10, 20]);
+        run.transfers = vec![transfer(name, "Old FC", "New FC")];
+        run.run().matched[0].player_id
+    };
+    assert_eq!(found("Maicon", &[1], &[]), Some(1));
+    assert_eq!(found("Maicon", &[], &[1]), None);
+    assert_eq!(found("Souza Leonai", &[], &[2]), Some(2));
+    assert_eq!(found("João Pedro", &[3], &[4]), Some(3));
+    assert_eq!(found("João Pedro", &[3, 4], &[]), None);
+}
+
+/// The game has many a full-back in midfield.
+#[test]
+fn a_rare_name_counts_more_than_the_position() {
+    let m = matcher_with_attrs(
+        &[
+            ("Cebrail Makreckis", 1),
+            ("Lucas Makreckis", 2),
+            ("Patric", 3),
+        ],
+        HashMap::from([
+            (1, attrs("CMF", 24)),
+            (2, attrs("CF", 24)),
+            (3, attrs("CB", 32)),
+        ]),
+        &[("Old FC", 10), ("New FC", 20)],
+    );
+    let found = |name: &str, position: &str, age: u32, old: &[u32]| {
+        let teams = vec![(10, old.to_vec()), (20, vec![])];
+        let mut run = MatchRun::new(&m, teams, &[10, 20]);
+        run.transfers = vec![Transfer {
+            position: position.to_owned(),
+            age,
+            ..transfer(name, "Old FC", "New FC")
+        }];
+        run.run().matched[0].player_id
+    };
+    assert_eq!(found("Makreckis Cebrails", "DF", 0, &[1, 2]), Some(1));
+    assert_eq!(found("Patric", "CM", 0, &[3]), Some(3));
+    // Too much else is different, or too little the same.
+    assert_eq!(found("Makreckis Cebrails", "DF", 35, &[1, 2]), None);
+    assert_eq!(found("Makreckis Cebrails", "GK", 0, &[1, 2]), None);
+    assert_eq!(found("Makreckis", "MF", 0, &[1]), Some(1));
+    assert_eq!(found("Makreckis", "DF", 0, &[1]), None);
+    assert_eq!(found("Makreckis Cebrails", "DF", 0, &[2]), None);
 }
 
 /// An enabled destination-only registration with explicit proof.
@@ -661,6 +766,17 @@ fn stateful_matching_recovers_renamed_player_from_fotmob_history() {
 
     assert_eq!(out.matched[0].player_id, Some(3001));
     assert_eq!(out.matched[0].player_confidence, 100.0);
+
+    // At neither of the two clubs, his names have to have something in common.
+    run.teams = vec![(10, vec![]), (20, vec![])];
+    for (name, player) in [
+        ("Another Person", None),
+        ("Database Person", None),
+        ("Legacy Name", Some(3001)),
+    ] {
+        run.transfers[0].player_name = name.to_owned();
+        assert_eq!(run.run().matched[0].player_id, player, "{name}");
+    }
 }
 
 // py: test_stateful_matching_rejects_conflicting_fotmob_history
@@ -953,12 +1069,15 @@ fn overflow_never_releases_a_player_the_feed_puts_at_the_club() {
         crate::planning::plan_roster_actions(&crate::planning::RosterPlanInput {
             matches: events,
             teams: &slots,
+            team_names: &HashMap::new(),
             club_ids: &clubs,
             overflow,
             superseded_loan_sources: &no_superseded(events.len()),
             already_applied: &[],
             allow_overflow_release: true,
             live_squad_ids: &HashMap::new(),
+            whereabouts: &HashMap::new(),
+            unread_clubs: &HashSet::new(),
         })
     };
 
@@ -973,7 +1092,7 @@ fn overflow_never_releases_a_player_the_feed_puts_at_the_club() {
         "player 2000 is the feed's signing and stays; the next one goes"
     );
 
-    // His own later departure from the club takes the protection away.
+    // His own departure from the club makes the room.
     let leaving = matched(
         dated(
             transfer("Held", "Destination", "Free Agent"),
@@ -986,7 +1105,15 @@ fn overflow_never_releases_a_player_the_feed_puts_at_the_club() {
     );
     let with_departure = [events[0].clone(), events[1].clone(), leaving];
     let output = plan(&FirstUnprotected, &with_departure);
-    assert_eq!(output.actions[1].overflow_player_id, Some(2000));
+    assert_eq!(
+        actions(&output),
+        [
+            ("noop", Some(destination)),
+            ("release", Some(destination)),
+            ("add", None)
+        ]
+    );
+    assert_eq!(output.actions[2].overflow_player_id, None);
 }
 
 // py: test_stale_fotmob_history_identity_does_not_block_player_forever
@@ -1051,6 +1178,50 @@ fn live_squad_identity_overrides_conflicting_history() {
     assert_eq!(out.matched[0].player_id, Some(3002));
     assert_eq!(out.report.fotmob_player_ids.get(&777), Some(&3002));
     assert_eq!(out.report.live_squad_ids.get(&10), Some(&club_set(&[3002])));
+}
+
+/// Neither the log nor a name makes one player of two whom the live squads
+/// tell apart.
+#[test]
+fn live_squads_overrule_the_log_and_the_name() {
+    let m = matcher(&[("First Player", 3001)], &[("Old FC", 10), ("New FC", 20)]);
+    let bound = identity(&[(100, 10)], Some(&m));
+    let mut run = MatchRun::new(&m, vec![(10, vec![3001]), (20, vec![])], &[10, 20]);
+    run.identity = Some(&bound);
+    let news = |name: &str, fotmob: Option<i64>| Transfer {
+        player_id_fotmob: fotmob,
+        ..transfer(name, "Old FC", "New FC")
+    };
+    let log = vec![HistoryEntry {
+        player_id: Some(3001),
+        fotmob_player_id: Some(777),
+        ..HistoryEntry::default()
+    }];
+
+    // The one in the squad is somebody the save does not have.
+    run.snapshots = vec![snapshot(
+        "Old FC",
+        100,
+        vec![member("Total Stranger", Some(777))],
+    )];
+    run.transfers = vec![news("Total Stranger", Some(777))];
+    run.history = log.clone();
+    assert_eq!(run.run().matched[0].player_id, None);
+
+    // The one in the squad is the player, so the other one is not.
+    run.snapshots = vec![snapshot(
+        "Old FC",
+        100,
+        vec![member("First Player", Some(888))],
+    )];
+    run.transfers = vec![news("First Player", Some(777))];
+    for history in [log, Vec::new()] {
+        run.history = history;
+        assert_eq!(run.run().matched[0].player_id, None);
+    }
+    // Without a FotMob id it may well be him.
+    run.transfers = vec![news("First Player", None)];
+    assert_eq!(run.run().matched[0].player_id, Some(3001));
 }
 
 // py: test_undecidable_identity_conflict_is_reported_with_reason

@@ -79,8 +79,11 @@ picks up every transfer you haven't applied yet. From the command line use
 
 ## Good to know
 
-- **Supported:** Football Life 2027, Football Life 2026 and PES 2021. Saves
-  from patches that change the database a lot (such as UML) may not work.
+- **Supported:** Football Life 2027, Football Life 2026, and PES 2021 without
+  patches. Other patches for PES 2021 (T99, UML, ...) are not supported. PES
+  2021 has been tested less than Football Life: look at **Preview changes**
+  first, and tell us in
+  [Issues](https://github.com/gvoze32/fldailyedit/issues) if something is wrong.
 - **The game folder is required for every save.** The app reads the player and
   club lists from your own game installation; it does not ship any. Choose the
   game that matches your save, or the update stops before anything is written.
@@ -88,16 +91,19 @@ picks up every transfer you haven't applied yet. From the command line use
   `download` folder only has `data_s2526.cpk` and your save came from a later
   Football Life update, it tells you how many players are missing and that
   `data_extra.cpk` was not found. Install the latest update there, or choose the
-  folder of the game you actually play. When several game files are present, the
-  app uses the one that knows the most of your save's players.
+  folder of the game you actually play. For PES 2021 it reads the `Data` folder
+  and the data packs in `download`; install the latest one. When several game
+  files are present, the app uses the one that knows the most of your save's
+  players.
 - **New players are never created.** If a player isn't in your save, his
   transfer is skipped and counted under **Not applied**.
 - **Promoted and relegated clubs move to their current league.** A full update
   also checks FotMob for the leagues of this season and, when the save has the
   club, swaps it into the right division: a club now in the Premier League
-  trades places with one that dropped to the Championship, so every league keeps
-  its size. Clubs the save does not have are never added, and a pair of leagues
-  that FotMob does not match clearly is left alone and listed as a warning.
+  trades places with one that left it, so every league keeps its size. Clubs
+  the save does not have are never added, so as many others stay where they no
+  longer play. A division that FotMob does not match clearly is left alone and
+  listed as a warning.
   This changes how the game builds its leagues, so start a **new** Master
   League or Become a Legend career afterwards: careers you already started keep
   their own data. It is the **League teams** option once **Full update** is
@@ -108,10 +114,10 @@ picks up every transfer you haven't applied yet. From the command line use
   wrong, nothing is written.
 - **Backups** of your old saves, reports and logs are kept in
   `%LOCALAPPDATA%\FLDailyEdit`.
-- Transfer data comes from FotMob, checked against Transfermarkt, Wikipedia
-  and other football sites. The first update also downloads FotMob's club list
-  (a few seconds) and keeps it for 30 days, so it needs an
-  internet connection.
+- Transfer data comes from FotMob, checked against Wikipedia and other football
+  sites. A site that can't be read is skipped with a warning. Every update needs
+  an internet connection; the first one also downloads FotMob's club list (a few
+  seconds) and keeps it for 30 days.
 
 ## For developers
 
@@ -128,8 +134,9 @@ Tests that need local data (fixtures, recorded runs, a save or game files) skip
 when it is absent; the repository ships none, so a fresh clone runs only the
 self-contained tests.
 
-To release, bump `version` in `Cargo.toml` and push to `main`. GitHub Actions
-tests, builds the Windows exe and publishes `vX.Y.Z`.
+To release, write the version's section in [CHANGELOG.md](CHANGELOG.md), bump
+`version` in `Cargo.toml` and push to `main`. GitHub Actions tests, builds the
+Windows exe and publishes `vX.Y.Z` with that section as its notes.
 
 ## Credits
 

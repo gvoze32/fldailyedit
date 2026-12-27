@@ -1,32 +1,67 @@
-//! Network smoke test (ignored by default): one real request through the
-//! rustls transport.
+//! Network smoke tests (ignored by default) over the live transport. They
+//! show whether FotMob's pages still carry the data the app reads.
 //!
-//!     cargo test -p fl-sources live_feed_page -- --ignored
+//!     cargo test -p fl-sources live_fotmob -- --ignored --nocapture
 
-use crate::fotmob::parse::parse_fotmob_item;
-use crate::fotmob::{DEFAULT_HEADERS, feed_url};
-use crate::http::{HttpClient, Request, RetryPolicy};
+use std::collections::HashMap;
 
+use chrono::Utc;
+
+use crate::fotmob::{ClubsRequest, FotmobOptions, FotmobScraper};
+use crate::http::{HttpClient, Request};
+use crate::leagues::fetch_leagues_teams;
+
+/// Two clubs, one with and one without its slug, and one league.
 #[tokio::test]
 #[ignore = "needs network access"]
-async fn live_feed_page() {
+async fn live_fotmob_pages() {
     let client = HttpClient::live().expect("rustls client");
-    let request = Request::get(feed_url(1, false)).headers(DEFAULT_HEADERS);
-    let body = client
-        .get_json(&request, &RetryPolicy::FOTMOB)
-        .await
-        .expect("FotMob feed page 1");
-    let items = body["transfers"].as_array().expect("transfers array");
-    assert!(!items.is_empty());
-    let parsed = items
-        .iter()
-        .filter(|item| parse_fotmob_item(item).is_some())
-        .count();
-    assert!(
-        parsed * 2 > items.len(),
-        "{parsed}/{} items parsed",
-        items.len()
+    let scraper = FotmobScraper::new(
+        client.clone(),
+        FotmobOptions {
+            team_slugs: HashMap::from([(9825, "arsenal".to_owned())]),
+            ..FotmobOptions::default()
+        },
     );
+    let clubs = scraper
+        .fetch_clubs(&[9825, 8455], &ClubsRequest::default(), Utc::now(), None)
+        .await
+        .expect("club pages");
+    for snapshot in &clubs.squad_snapshots {
+        eprintln!(
+            "{}: {} players, league {:?}, formation {:?}",
+            snapshot.club_name,
+            snapshot.members.len(),
+            snapshot.primary_league_id,
+            snapshot.formation
+        );
+    }
+    eprintln!(
+        "{} transfers, {} shirt numbers, {} captains",
+        clubs.transfers.len(),
+        clubs.roster_updates.len(),
+        clubs.captain_updates.len()
+    );
+    assert_eq!(clubs.squad_snapshots.len(), 2);
+    assert!(clubs.roster_updates.len() > 30);
+    assert_eq!(clubs.club_pages.len(), 2);
+    for page in &clubs.club_pages {
+        assert!(!page.women && !page.country.is_empty(), "{page:?}");
+        let league = page.league().expect("a league");
+        assert!(
+            page.tables
+                .iter()
+                .any(|table| table.league_id == league.league_id
+                    && table.teams.iter().any(|team| team.0 == page.team_id_fotmob)),
+            "{} is not in the table of its own league",
+            page.name
+        );
+    }
+
+    let league = fetch_leagues_teams(&client, &[47]).await.remove(0);
+    let league = league.expect("league page");
+    eprintln!("{} {}: {:?}", league.name, league.season, league.teams);
+    assert_eq!(league.teams.len(), 20);
 }
 
 /// Live crawl of the FotMob team sitemaps, compared with the recorded

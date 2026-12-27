@@ -1,6 +1,8 @@
 pub mod api;
 pub mod backup;
 pub mod club_identity;
+pub mod club_names;
+pub mod countries;
 pub mod game_coverage;
 pub mod locations;
 pub mod lock;
@@ -8,7 +10,9 @@ pub mod log;
 pub mod match_db;
 pub mod matcher;
 pub mod native;
+pub mod pages;
 pub mod paths;
+pub mod pes_names;
 pub mod pipeline;
 pub mod planning;
 pub mod report;

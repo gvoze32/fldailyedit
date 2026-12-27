@@ -6,10 +6,13 @@ mod common;
 use std::fs;
 
 use common::{Scenario, Workdir, run, tree};
+use fl_engine::Services;
 use fl_engine::api::{
     CancelToken, ErrorCode, Outcome, Progress, Stage, UpdateParts, UpdateRequest,
 };
+use fl_engine::log::TransferLog;
 use fl_engine::native::NativeFiles;
+use fl_engine::pages::PreviewPages;
 
 fn small() -> Option<(Scenario, Workdir)> {
     let scenario = Scenario::open(true, "small")?;
@@ -127,6 +130,99 @@ fn dry_run_writes_nothing_anywhere() {
     assert_eq!(fs::read(&workdir.input).unwrap(), input_before);
 }
 
+/// The transfer log tells what was done to a save. Once a backup is restored
+/// it is wrong, and must not keep the update from being done again.
+#[test]
+fn a_restored_save_gets_the_whole_update_again() {
+    let Some((scenario, workdir)) = small() else {
+        return;
+    };
+    let in_place = UpdateRequest {
+        edit_path: workdir.output.clone(),
+        output_path: None,
+        ..workdir.request(&scenario)
+    };
+    fs::create_dir_all(workdir.output.parent().unwrap()).unwrap();
+    let update = || {
+        fs::copy(&workdir.input, &workdir.output).unwrap();
+        run(&workdir, &scenario, &in_place, &CancelToken::new(), |_| {}).unwrap()
+    };
+    let first = update();
+    assert_eq!(first.outcome, Outcome::Updated);
+    let updated = fs::read(&workdir.output).unwrap();
+    let again = update();
+    assert_eq!(again.counts, first.counts);
+    assert!(fs::read(&workdir.output).unwrap() == updated, "same save");
+
+    // Nor must the first update count once more after the second.
+    let log = TransferLog::new(workdir.state.join("transfer_log.jsonl")).read(None, false);
+    let on_nothing = log.iter().filter(|r| r.follows.as_deref() == Some(""));
+    assert_eq!(on_nothing.count() * 2, log.len());
+}
+
+/// Whoever is left alone is in the report. The log is short enough to read.
+#[test]
+fn the_log_tells_what_the_run_does() {
+    let Some((scenario, workdir)) = small() else {
+        return;
+    };
+    let mut log: Vec<String> = Vec::new();
+    let request = workdir.request(&scenario);
+    let result = run(
+        &workdir,
+        &scenario,
+        &request,
+        &CancelToken::new(),
+        |p: &Progress| {
+            if log.last() != Some(&p.message) {
+                log.push(p.message.clone());
+            }
+        },
+    )
+    .unwrap();
+    let skipped = result.counts.safety_skipped as usize;
+    assert!(log.len() < skipped, "{skipped} skipped, but {log:#?}");
+}
+
+/// Previews and updates share the club pages they download, though a preview
+/// saves nothing.
+#[test]
+fn nobody_downloads_a_club_page_twice() {
+    let Some((scenario, workdir)) = small() else {
+        return;
+    };
+    let (services, transport) = workdir.recorded_services(&scenario);
+    let update = workdir.request(&scenario);
+    let preview = UpdateRequest {
+        dry_run: true,
+        ..update.clone()
+    };
+    let club_pages_for = |request: &UpdateRequest, services: &Services| {
+        transport.delivered.lock().unwrap().clear();
+        let env = workdir.environment();
+        let quiet = &mut |_| {};
+        fl_engine::run_update_with(request, &env, services, quiet, &CancelToken::new()).unwrap();
+        let delivered = transport.delivered.lock().unwrap();
+        let pages = delivered.iter().filter(|url| url.contains("/teams/"));
+        pages.count()
+    };
+
+    let clubs = club_pages_for(&preview, &services);
+    assert!(clubs > 0);
+    assert!(tree(&workdir.state).is_empty(), "a preview saves nothing");
+    assert_eq!(club_pages_for(&preview, &services), 0, "a second look");
+    assert_eq!(club_pages_for(&update, &services), 0, "the update after it");
+
+    // The app was closed in between, but the update has kept its pages.
+    let reopened = Services {
+        preview_pages: PreviewPages::default(),
+        ..services
+    };
+    let state_before = tree(&workdir.state);
+    assert_eq!(club_pages_for(&preview, &reopened), 0, "after an update");
+    assert_eq!(tree(&workdir.state), state_before);
+}
+
 #[test]
 fn concurrent_output_writer_wins() {
     let Some((scenario, workdir)) = small() else {
@@ -231,6 +327,21 @@ fn in_place_rerun_backs_up_the_previous_save_and_extends_the_log() {
     let edit = fl_save::edit_file::EditFile::from_bytes(blocks.data).unwrap();
     assert!(edit.validate_integrity().is_valid());
     assert!(!workdir.output.with_file_name(".EDIT00000000.lock").exists());
+}
+
+/// The next automatic run has to look at all the other clubs' transfers.
+#[test]
+fn an_update_of_some_clubs_does_not_move_the_transfer_window() {
+    let Some((scenario, workdir)) = small() else {
+        return;
+    };
+    let request = workdir.request(&scenario);
+    assert!(request.club.is_some());
+    let done = run(&workdir, &scenario, &request, &CancelToken::new(), |_| {}).unwrap();
+    assert!(done.counts.transfers > 0);
+    let log = TransferLog::new(workdir.state.join("transfer_log.jsonl")).read(None, false);
+    assert!(!log.is_empty());
+    assert!(log.iter().all(|record| record.window_neutral));
 }
 
 /// A run that checks no transfers must leave everything the next automatic
@@ -352,7 +463,7 @@ fn a_run_without_game_data_fails_early_and_says_where_to_find_it() {
     assert!(
         error
             .message
-            .contains("game folder that contains the download folder"),
+            .contains("the folder the game is installed in"),
         "{error}"
     );
 }

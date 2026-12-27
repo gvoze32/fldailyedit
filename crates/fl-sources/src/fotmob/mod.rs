@@ -1,45 +1,56 @@
-//! FotMob: the live transfer feed, per-club team payloads (transfers, squads,
-//! shirt numbers, captains, last lineup, formation) and their parsers.
+//! FotMob: club pages (transfers, squads, shirt numbers, captains, last
+//! lineup, formation) and their parsers.
 //!
-//! Failure policy: any failed *fetch* of the feed or of
-//! a requested club aborts the scrape with [`FotmobError::Incomplete`] — a
-//! partial snapshot must never be applied. A payload that *parses* oddly never
-//! aborts anything: the affected fields are simply missing (one shifted
-//! payload never kills every club's gather).
+//! Failure policy: a club whose page cannot be read is left out and named in
+//! [`ScrapeResult::unread_clubs`], so the caller knows which squads it has
+//! not seen. That is tolerated for a few clubs of a full run only; more than
+//! that (or any club of a short list) aborts the scrape with
+//! [`FotmobError::Incomplete`]. A payload that *parses* oddly never aborts
+//! anything: the affected fields are simply missing (one shifted payload
+//! never kills every club's gather).
 
 pub(crate) mod cache;
+pub(crate) mod page;
 pub(crate) mod parse;
 #[cfg(test)]
 mod tests;
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration as StdDuration;
 
 use chrono::{DateTime, Duration, Utc};
 use futures_util::future::try_join_all;
+use futures_util::stream::{self, StreamExt};
 use serde_json::Value;
-use sha2::{Digest, Sha256};
 use tokio::sync::Semaphore;
 
 use self::cache::{CachedFormation, TEAM_CACHE_TTL, TeamPayloadCache};
+pub use self::page::team_page_url;
+use self::page::{PAGE_HEADERS, PAGE_TIMEOUT, PageError, team_download_url, team_payload};
 pub use self::parse::window_disposition;
 use self::parse::{
-    Disposition, extract_captain, extract_shirt_number_updates, extract_squad_snapshot,
+    MIN_SQUAD_MEMBERS, extract_captain, extract_club_page, extract_squad_snapshot,
     extract_transfers_from_team_data, formation_from_match_page, latest_team_match_page,
-    parse_fotmob_item, payload_team_name, team_api_url,
+    payload_team_name, shirt_number_updates,
 };
 use crate::dates::{DateError, DateRange, SinceDate, Window, resolve_date_range};
-use crate::http::{HttpClient, HttpError, Request, Response, RetryPolicy};
-use crate::model::{CaptainUpdate, ScrapeResult, SquadSnapshot, Transfer, merge_transfers};
+use crate::http::{HttpClient, HttpError, Request, RetryPolicy};
+use crate::leagues::{TeamLeague, parse_team_league};
+use crate::model::{
+    CaptainUpdate, ClubPage, ScrapeResult, SquadSnapshot, Transfer, UnreadClub, merge_transfers,
+};
 
-pub const TRANSFERS_URL: &str = "https://www.fotmob.com/transfers";
-/// Safety bound on feed pagination (a broken endpoint must not loop forever).
-pub const AUTO_PAGE_LIMIT: u32 = 250;
+/// Of a full run's clubs, one in this many may stay unread.
+const CLUBS_PER_TOLERATED_GAP: usize = 20;
+/// When not even one club was read after this many, FotMob is refusing us.
+const GIVE_UP_AFTER: usize = 5;
+/// A club read this recently exists: an empty page is FotMob's trouble then.
+const KNOWN_CLUB_AGE: Duration = Duration::days(30);
 
-/// Headers FotMob API requests carry.
+/// Headers every FotMob request carries.
 pub const DEFAULT_HEADERS: [(&str, &str); 3] = [
     (
         "User-Agent",
@@ -47,21 +58,8 @@ pub const DEFAULT_HEADERS: [(&str, &str); 3] = [
          Chrome/128.0.0.0 Safari/537.36",
     ),
     ("Accept", "application/json, text/plain, */*"),
-    ("Referer", TRANSFERS_URL),
-];
-
-/// Headers for rendered match pages (override Accept/Referer of the defaults).
-const PAGE_HEADERS: [(&str, &str); 2] = [
-    ("Accept", "text/html,application/xhtml+xml"),
     ("Referer", "https://www.fotmob.com/"),
 ];
-
-/// Feed page URL (`orderBy=lastModified`, EUR fees).
-pub fn feed_url(page: u32, popular_only: bool) -> String {
-    format!(
-        "https://www.fotmob.com/api/data/transfers?orderBy=lastModified&page={page}&minFeeCurrency=EUR&popular={popular_only}"
-    )
-}
 
 #[derive(Debug, thiserror::Error)]
 pub enum FotmobError {
@@ -106,6 +104,9 @@ pub struct FotmobOptions {
     /// club's concurrency slot is taken).
     pub club_cooldown: StdDuration,
     pub retry: RetryPolicy,
+    /// Each club's name in its page address, by FotMob id. A club without one
+    /// is still found, through a redirect.
+    pub team_slugs: HashMap<i64, String>,
 }
 
 impl Default for FotmobOptions {
@@ -116,18 +117,9 @@ impl Default for FotmobOptions {
             club_concurrency: 4,
             club_cooldown: StdDuration::from_millis(500),
             retry: RetryPolicy::FOTMOB,
+            team_slugs: HashMap::new(),
         }
     }
-}
-
-/// Scope of the global transfer-feed scrape.
-#[derive(Debug, Clone, Default)]
-pub struct FeedRequest {
-    /// Page cap; `None` = [`AUTO_PAGE_LIMIT`] (reaching it is an error).
-    pub max_pages: Option<u32>,
-    pub popular_only: bool,
-    pub since: Option<SinceDate>,
-    pub window: Window,
 }
 
 /// Date scope for club scrapes.
@@ -138,6 +130,9 @@ pub struct ClubsRequest {
     /// Do not open a finished match page when the team payload has no last
     /// lineup (callers that never use formations).
     pub skip_match_formations: bool,
+    /// These clubs are guesses, not clubs of the save: any number of them may
+    /// stay unread. FotMob refusing the first few still ends the scrape.
+    pub optional_clubs: bool,
 }
 
 /// Progress callback: `(message, index, total)`.
@@ -148,9 +143,23 @@ pub struct FotmobScraper {
     options: FotmobOptions,
 }
 
-enum ObjectFetch {
-    NotModified,
-    Object(Value, Response),
+/// Why one club's data could not be read.
+#[derive(Debug)]
+enum ClubError {
+    /// FotMob has no club under this id.
+    NoSuchClub,
+    /// The club exists as far as we know, but its page gave nothing.
+    Unread(String),
+    Cancelled,
+}
+
+impl From<FotmobError> for ClubError {
+    fn from(error: FotmobError) -> Self {
+        match error {
+            FotmobError::Cancelled => Self::Cancelled,
+            FotmobError::Incomplete(message) => Self::Unread(message),
+        }
+    }
 }
 
 struct ClubResult {
@@ -159,6 +168,7 @@ struct ClubResult {
     roster_updates: Vec<Transfer>,
     snapshot: SquadSnapshot,
     captains: Vec<CaptainUpdate>,
+    page: ClubPage,
 }
 
 struct ClubRun<'a> {
@@ -167,10 +177,71 @@ struct ClubRun<'a> {
     range: DateRange,
     now: DateTime<Utc>,
     total: usize,
-    /// Clubs whose payload has been processed so far (progress counter).
+    /// Clubs dealt with so far, read or not (progress counter).
     done: AtomicUsize,
+    /// Clubs without data so far.
+    gaps: Mutex<Vec<UnreadClub>>,
     progress: Option<ProgressFn<'a>>,
     skip_match_formations: bool,
+    optional_clubs: bool,
+}
+
+impl ClubRun<'_> {
+    fn report(&self, message: &str) {
+        let done = self.done.fetch_add(1, Ordering::Relaxed) + 1;
+        if let Some(progress) = self.progress {
+            progress(message, done, self.total);
+        }
+    }
+
+    /// Note a club without data; an error once there are too many to go on.
+    fn note_gap(&self, gap: UnreadClub) -> Result<(), FotmobError> {
+        let mut gaps = self.gaps.lock().unwrap_or_else(PoisonError::into_inner);
+        self.report(&format!(
+            "FotMob squads — club {} could not be read",
+            gap.team_id_fotmob
+        ));
+        let done = self.done.load(Ordering::Relaxed);
+        gaps.push(gap);
+        // "No such club" is an answer.
+        let unanswered = gaps.iter().filter(|gap| gap.exists).count();
+        let refused = unanswered >= GIVE_UP_AFTER && gaps.len() == done;
+        let tolerated = self.optional_clubs || gaps.len() <= self.total / CLUBS_PER_TOLERATED_GAP;
+        if tolerated && !refused {
+            return Ok(());
+        }
+        let last = gaps.last().expect("a gap was just added");
+        Err(FotmobError::Incomplete(if gaps.len() == 1 {
+            format!(
+                "FotMob club {} could not be read: {}",
+                last.team_id_fotmob, last.reason
+            )
+        } else {
+            format!(
+                "FotMob gave no data for {} of the first {done} clubs (club {}: {}); try again later",
+                gaps.len(),
+                last.team_id_fotmob,
+                last.reason
+            )
+        }))
+    }
+}
+
+/// Whoever is in a club's squad is no longer at another where he played last.
+fn drop_who_is_elsewhere(squads: &mut Vec<SquadSnapshot>) {
+    let listed: HashSet<i64> = squads
+        .iter()
+        .filter(|squad| squad.complete)
+        .flat_map(|squad| &squad.members)
+        .filter_map(|member| member.player_id_fotmob)
+        .collect();
+    for squad in squads.iter_mut().filter(|squad| !squad.complete) {
+        let is_elsewhere = |id: i64| listed.contains(&id);
+        squad
+            .members
+            .retain(|member| !member.player_id_fotmob.is_some_and(is_elsewhere));
+    }
+    squads.retain(|squad| squad.members.len() >= MIN_SQUAD_MEMBERS);
 }
 
 impl FotmobScraper {
@@ -178,162 +249,59 @@ impl FotmobScraper {
         Self { http, options }
     }
 
-    async fn fetch_object(
-        &self,
-        url: &str,
-        label: &str,
-        extra_headers: &[(String, String)],
-    ) -> Result<ObjectFetch, FotmobError> {
-        let request = Request::get(url)
-            .headers(DEFAULT_HEADERS)
-            .headers(extra_headers.iter().cloned());
-        let response = self
-            .http
-            .execute(&request, &self.options.retry)
-            .await
-            .map_err(|e| map_http(e, label))?;
-        match response.status {
-            304 => Ok(ObjectFetch::NotModified),
-            200 => {
-                let value: Value = response
-                    .json()
-                    .map_err(|e| FotmobError::Incomplete(format!("Error fetching {label}: {e}")))?;
-                if value.is_object() {
-                    Ok(ObjectFetch::Object(value, response))
-                } else {
-                    Err(FotmobError::Incomplete(format!(
-                        "{label} returned a non-object JSON payload"
-                    )))
-                }
-            }
-            status => Err(FotmobError::Incomplete(format!(
-                "{label} returned HTTP {status}"
-            ))),
-        }
-    }
-
-    /// Fetch the global transfer feed, page by page, until it is empty or
-    /// repeats. The feed is ordered by modification time, so an old item is
-    /// no stop signal.
-    pub async fn fetch_transfers(
-        &self,
-        request: &FeedRequest,
-        now: DateTime<Utc>,
-    ) -> Result<ScrapeResult, FotmobError> {
-        let today = now.date_naive();
-        let (start, end) = resolve_date_range(request.since.as_ref(), request.window, today)?;
-        if let Some(start) = start {
-            tracing::info!(
-                "Scraping FotMob transfers window: {start} to {}",
-                end.map_or("latest".to_owned(), |e| e.to_string())
-            );
-        }
-        let page_limit = request.max_pages.unwrap_or(AUTO_PAGE_LIMIT);
-        let mut transfers = Vec::new();
-        let mut pending = Vec::new();
-        let mut seen_pages: HashSet<[u8; 32]> = HashSet::new();
-        for page in 1..=page_limit {
-            let label = format!("FotMob page {page}");
-            let url = feed_url(page, request.popular_only);
-            tracing::debug!("Fetching FotMob API page {page}: {url}");
-            let ObjectFetch::Object(data, _) = self.fetch_object(&url, &label, &[]).await? else {
-                return Err(FotmobError::Incomplete(format!(
-                    "{label} returned HTTP 304"
-                )));
-            };
-            let raw_transfers = match data.get("transfers") {
-                None => &[][..],
-                Some(Value::Array(items)) => items.as_slice(),
-                Some(_) => {
-                    return Err(FotmobError::Incomplete(format!(
-                        "{label} returned an invalid transfers field"
-                    )));
-                }
-            };
-            if raw_transfers.is_empty() {
-                tracing::info!("FotMob page {page} returned empty transfers list. Stopping.");
-                return Ok(ScrapeResult {
-                    transfers,
-                    pending_transfers: pending,
-                    ..ScrapeResult::default()
-                });
-            }
-            let signature: [u8; 32] =
-                Sha256::digest(Value::Array(raw_transfers.to_vec()).to_string().as_bytes()).into();
-            if !seen_pages.insert(signature) {
-                tracing::warn!("FotMob page {page} repeated an earlier page. Stopping pagination.");
-                return Ok(ScrapeResult {
-                    transfers,
-                    pending_transfers: pending,
-                    ..ScrapeResult::default()
-                });
-            }
-            tracing::info!("FotMob page {page} returned {} items", raw_transfers.len());
-
-            let (mut eligible, mut parsed, mut malformed) = (0usize, 0usize, 0usize);
-            for item in raw_transfers {
-                if !item.is_object() {
-                    malformed += 1;
-                    continue;
-                }
-                if crate::lenient::is_truthy(item.get("contractExtension").unwrap_or(&Value::Null))
-                {
-                    continue;
-                }
-                eligible += 1;
-                let Some(transfer) = parse_fotmob_item(item) else {
-                    malformed += 1;
-                    continue;
-                };
-                parsed += 1;
-                match window_disposition(&transfer, start, end, today) {
-                    Disposition::Keep => transfers.push(transfer),
-                    Disposition::Pending => pending.push(transfer),
-                    Disposition::Drop => {}
-                }
-            }
-            if eligible > 0 && parsed == 0 {
-                return Err(FotmobError::Incomplete(format!(
-                    "{label} contained {eligible} transfer items but none matched the expected schema"
-                )));
-            }
-            if malformed > 5.max(raw_transfers.len() / 2) {
-                return Err(FotmobError::Incomplete(format!(
-                    "{label} was mostly malformed ({malformed}/{} items)",
-                    raw_transfers.len()
-                )));
-            }
-        }
-        Err(FotmobError::Incomplete(format!(
-            "FotMob pagination reached safety limit ({page_limit} pages) before an empty or repeated page"
-        )))
-    }
-
-    /// Team payload through the cache: revalidate with ETag/Last-Modified when
-    /// a validator is stored, never accepting a stale payload after a failure.
+    /// One club's data through the cache: its page is revalidated with
+    /// ETag/Last-Modified when a validator is stored, and a stale payload is
+    /// never accepted after a failure. A page without the club's data is asked
+    /// for once more, since FotMob also renders one when its own data is late.
     async fn fetch_team(
         &self,
         team_id: i64,
         cache: &TeamPayloadCache,
         now: DateTime<Utc>,
-    ) -> Result<Arc<Value>, FotmobError> {
-        let url = team_api_url(team_id);
-        let label = format!("FotMob team API {team_id}");
+    ) -> Result<Arc<Value>, ClubError> {
+        let slug = self.options.team_slugs.get(&team_id).map(String::as_str);
+        let url = team_download_url(team_id, slug);
         let conditional = cache.conditional_headers(team_id);
-        let fetched = self.fetch_object(&url, &label, &conditional).await?;
-        match fetched {
-            ObjectFetch::Object(data, response) => Ok(cache.update(team_id, data, &response, now)),
-            ObjectFetch::NotModified if !conditional.is_empty() => {
-                cache.touch(team_id, now).ok_or_else(|| {
-                    FotmobError::Incomplete(format!(
-                        "FotMob team cache {team_id} is not a JSON object"
-                    ))
-                })
+        let request = Request::get(url)
+            .headers(DEFAULT_HEADERS)
+            .headers(PAGE_HEADERS)
+            .headers(conditional.iter().cloned())
+            .timeout(PAGE_TIMEOUT);
+        let mut problem = PageError::Unreadable;
+        for attempt in 0..2 {
+            if attempt > 0 {
+                self.http
+                    .pause(self.options.club_cooldown * 4)
+                    .await
+                    .map_err(|e| map_http(e, "club page"))?;
             }
-            ObjectFetch::NotModified => Err(FotmobError::Incomplete(format!(
-                "FotMob team API {team_id} returned HTTP 304"
-            ))),
+            let response = self
+                .http
+                .execute(&request, &self.options.retry)
+                .await
+                .map_err(|e| map_http(e, "the club page"))?;
+            problem = match response.status {
+                200 => match team_payload(&response.text(), team_id) {
+                    Ok(data) => return Ok(cache.update(team_id, data, &response, now)),
+                    Err(problem) => problem,
+                },
+                304 => {
+                    return cache
+                        .touch(team_id, now)
+                        .ok_or_else(|| ClubError::Unread("the cached page is gone".to_owned()));
+                }
+                404 | 410 => PageError::NotFound,
+                status => {
+                    return Err(ClubError::Unread(format!(
+                        "the club page returned HTTP {status}"
+                    )));
+                }
+            };
         }
+        if problem == PageError::NotFound && !cache.fetched_within(team_id, KNOWN_CLUB_AGE, now) {
+            return Err(ClubError::NoSuchClub);
+        }
+        Err(ClubError::Unread(problem.to_string()))
     }
 
     /// Read a team's shape from its latest finished match page (optional;
@@ -393,7 +361,13 @@ impl FotmobScraper {
         Ok(formation.map(|f| (f, page_url)))
     }
 
-    async fn fetch_club(&self, run: &ClubRun<'_>, team_id: i64) -> Result<ClubResult, FotmobError> {
+    /// The club's data, `None` for a club that stays unread; an error once
+    /// too many of them do.
+    async fn fetch_club(
+        &self,
+        run: &ClubRun<'_>,
+        team_id: i64,
+    ) -> Result<Option<ClubResult>, FotmobError> {
         let _slot = run
             .permits
             .acquire()
@@ -402,33 +376,55 @@ impl FotmobScraper {
         tracing::info!("Fetching FotMob club {team_id}...");
         let cached = run.cache.fresh_payload(team_id, run.now);
         let used_network = cached.is_none();
-        let data = match cached {
-            Some(data) => data,
-            None => {
-                self.fetch_team(team_id, run.cache, run.now)
-                    .await
-                    .map_err(|error| match error {
-                        FotmobError::Incomplete(message) => FotmobError::Incomplete(format!(
-                            "Club scrape incomplete at FotMob team {team_id}: {message}"
-                        )),
-                        other => other,
-                    })?
-            }
+        let fetched = match cached {
+            Some(data) => Ok(data),
+            None => self.fetch_team(team_id, run.cache, run.now).await,
         };
+        let result = match fetched {
+            Ok(data) => self.read_club(run, team_id, &data).await.map(Some),
+            Err(ClubError::Cancelled) => return Err(FotmobError::Cancelled),
+            Err(error) => {
+                let (exists, reason) = match error {
+                    ClubError::Unread(reason) => (true, reason),
+                    _ => (false, "FotMob has no club under this id".to_owned()),
+                };
+                tracing::warn!("FotMob club {team_id} could not be read: {reason}");
+                run.note_gap(UnreadClub {
+                    team_id_fotmob: team_id,
+                    exists,
+                    reason,
+                })
+                .map(|()| None)
+            }
+        }?;
 
-        let team_name = payload_team_name(&data, &team_id.to_string());
-        if let Some(progress) = run.progress {
-            let done = run.done.fetch_add(1, Ordering::Relaxed) + 1;
-            progress(&format!("FotMob squads — {team_name}"), done, run.total);
+        // Cooldown while independent clubs progress concurrently; payloads
+        // served from the fresh cache made no request.
+        if used_network {
+            self.http
+                .pause(self.options.club_cooldown)
+                .await
+                .map_err(|e| map_http(e, "club cooldown"))?;
         }
+        Ok(result)
+    }
+
+    async fn read_club(
+        &self,
+        run: &ClubRun<'_>,
+        team_id: i64,
+        data: &Value,
+    ) -> Result<ClubResult, FotmobError> {
+        let team_name = payload_team_name(data, &team_id.to_string());
+        run.report(&format!("FotMob squads — {team_name}"));
         let today = run.now.date_naive();
         let (transfers, pending) =
-            extract_transfers_from_team_data(&data, run.range.0, run.range.1, today);
-        let roster_updates = extract_shirt_number_updates(&data, team_id, &team_name);
-        let mut snapshot = extract_squad_snapshot(&data, team_id, &team_name);
+            extract_transfers_from_team_data(data, run.range.0, run.range.1, today);
+        let mut snapshot = extract_squad_snapshot(data, team_id, &team_name, today);
+        let roster_updates = shirt_number_updates(&snapshot.members, team_id, &team_name);
         let found_formation =
             if snapshot.complete && snapshot.formation.is_none() && !run.skip_match_formations {
-                self.fetch_latest_team_formation(&data, team_id, &snapshot.club_name, run.cache)
+                self.fetch_latest_team_formation(data, team_id, &snapshot.club_name, run.cache)
                     .await?
             } else {
                 None
@@ -437,30 +433,60 @@ impl FotmobScraper {
             snapshot.formation = Some(formation);
             snapshot.formation_source_url = source_url;
         }
-        let captains = extract_captain(&data, team_id, &team_name)
+        let captains = extract_captain(data, team_id, &team_name)
             .into_iter()
             .collect();
-
-        // Cooldown while independent clubs progress concurrently; payloads
-        // served from the fresh cache made no team API request.
-        if used_network {
-            self.http
-                .pause(self.options.club_cooldown)
-                .await
-                .map_err(|e| map_http(e, "club cooldown"))?;
-        }
         Ok(ClubResult {
             transfers,
             pending,
             roster_updates,
             snapshot,
             captains,
+            page: extract_club_page(data, team_id, &team_name),
         })
     }
 
-    /// Fetch cached team payloads for FotMob club ids and extract dated
-    /// transfers, squads, shirt numbers and captains. Any failed club aborts
-    /// the whole scrape. Only complete squads become snapshots.
+    /// Current league of each of `team_ids`, in request order, read through
+    /// the club cache. A club whose page cannot be read or names no league is
+    /// left out (the caller decides what a thin sample is worth); only
+    /// cancellation is an error.
+    pub async fn fetch_team_leagues(
+        &self,
+        team_ids: &[i64],
+        now: DateTime<Utc>,
+    ) -> Result<Vec<TeamLeague>, FotmobError> {
+        let cache =
+            TeamPayloadCache::new(self.options.cache_dir.as_deref(), self.options.cache_ttl);
+        let results: Vec<(i64, Result<Arc<Value>, ClubError>)> =
+            stream::iter(team_ids.iter().copied())
+                .map(|team_id| {
+                    let cache = &cache;
+                    async move {
+                        let data = match cache.fresh_payload(team_id, now) {
+                            Some(data) => Ok(data),
+                            None => self.fetch_team(team_id, cache, now).await,
+                        };
+                        (team_id, data)
+                    }
+                })
+                .buffered(self.options.club_concurrency.max(1))
+                .collect()
+                .await;
+        cache.save();
+        let mut leagues = Vec::with_capacity(results.len());
+        for (team_id, result) in results {
+            match result {
+                Ok(data) => leagues.extend(parse_team_league(team_id, &data)),
+                Err(ClubError::Cancelled) => return Err(FotmobError::Cancelled),
+                Err(error) => tracing::warn!("FotMob club {team_id} has no league info: {error:?}"),
+            }
+        }
+        Ok(leagues)
+    }
+
+    /// Read the pages of FotMob club ids (through the cache) and extract dated
+    /// transfers, squads, shirt numbers and captains. Clubs that could not be
+    /// read are listed in the result, and too many of them fail the scrape.
     pub async fn fetch_clubs(
         &self,
         club_ids: &[i64],
@@ -489,8 +515,10 @@ impl FotmobScraper {
             now,
             total: targets.len(),
             done: AtomicUsize::new(0),
+            gaps: Mutex::new(Vec::new()),
             progress,
             skip_match_formations: request.skip_match_formations,
+            optional_clubs: request.optional_clubs,
         };
         let results = try_join_all(
             targets
@@ -503,15 +531,20 @@ impl FotmobScraper {
 
         let mut out = ScrapeResult::default();
         let (mut transfers, mut pending, mut roster) = (Vec::new(), Vec::new(), Vec::new());
-        for club in results {
+        for club in results.into_iter().flatten() {
             transfers.extend(club.transfers);
             pending.extend(club.pending);
             roster.extend(club.roster_updates);
-            if club.snapshot.complete {
-                out.squad_snapshots.push(club.snapshot);
-            }
+            out.squad_snapshots.push(club.snapshot);
             out.captain_updates.extend(club.captains);
+            out.club_pages.push(club.page);
         }
+        drop_who_is_elsewhere(&mut out.squad_snapshots);
+        out.unread_clubs = run
+            .gaps
+            .into_inner()
+            .unwrap_or_else(PoisonError::into_inner);
+        out.unread_clubs.sort_by_key(|club| club.team_id_fotmob);
         out.transfers = merge_transfers(transfers);
         out.roster_updates = merge_transfers(roster);
         out.pending_transfers = merge_transfers(pending);

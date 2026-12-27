@@ -11,12 +11,15 @@ use std::path::{Path, PathBuf};
 
 use chrono::{DateTime, Utc};
 use fl_fs::write_atomic;
+use fl_text::{casefold, is_non_club};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::log::{LogRecord, display_value, fmt_percent0, is_truthy, to_json_line};
+use crate::log::{
+    LogRecord, MADE_ROOM, MADE_ROOM_FOR, display_value, fmt_percent0, is_truthy, to_json_line,
+};
 
-const REPORT_TITLE: &str = "Football Life Live Sync Report";
+const REPORT_TITLE: &str = "Live Sync Report";
 const MARKDOWN_FILENAME: &str = "transfer_summary.md";
 const HTML_FILENAME: &str = "transfer_summary.html";
 /// Name of the skipped-transfer hand-off file inside the output directory.
@@ -65,6 +68,16 @@ pub struct SkippedRow {
     pub save_scope: String,
 }
 
+impl SkippedRow {
+    /// Both are about one transfer.
+    fn is_same_event(&self, other: &Self) -> bool {
+        let event = |row: &Self| {
+            [&row.player_name, &row.from_team, &row.to_team, &row.date].map(String::clone)
+        };
+        event(self) == event(other)
+    }
+}
+
 /// A club moved to another league division (promotion or relegation). Shown
 /// in the reports only; league moves are not transfers and are not logged.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -75,6 +88,26 @@ pub struct LeagueMove {
     /// League the club plays in now.
     pub to: String,
     pub dry_run: bool,
+}
+
+/// What a run changed besides the records of the transfer log.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ClubChanges {
+    pub leagues: Vec<LeagueMove>,
+}
+
+impl ClubChanges {
+    fn is_empty(&self) -> bool {
+        self.leagues.is_empty()
+    }
+
+    fn markdown(&self) -> Vec<String> {
+        league_markdown(&self.leagues)
+    }
+
+    fn html(&self) -> String {
+        league_html(&self.leagues)
+    }
 }
 
 /// Paths written by [`write_reports`].
@@ -115,25 +148,34 @@ pub fn write_reports(
     skipped: &[SkippedRow],
     generated: DateTime<Utc>,
 ) -> Result<ReportPaths, ReportError> {
-    write_reports_noted(dir, entries, Some(skipped), &[], None, generated)
+    let no_changes = ClubChanges::default();
+    write_reports_noted(
+        dir,
+        entries,
+        skipped,
+        Some(&[]),
+        &no_changes,
+        None,
+        generated,
+    )
 }
 
 /// [`write_reports`] for a run that updated only some parts of the save:
-/// `note` names them at the top of both reports. `skipped: None` means the
-/// run did not check transfers, so the existing skipped-transfer file (the
-/// next run's window input) is left exactly as it is.
+/// `note` names them at the top of both reports. The skipped-transfer file (the
+/// next run's window input) gets the rows `still_due` from earlier runs as
+/// well; `None` leaves it exactly as it is, as no transfer was checked.
 pub fn write_reports_noted(
     dir: &Path,
     entries: &[LogRecord],
-    skipped: Option<&[SkippedRow]>,
-    league_moves: &[LeagueMove],
+    skipped: &[SkippedRow],
+    still_due: Option<&[SkippedRow]>,
+    changes: &ClubChanges,
     note: Option<&str>,
     generated: DateTime<Utc>,
 ) -> Result<ReportPaths, ReportError> {
     fs::create_dir_all(dir)?;
-    let rows = skipped.unwrap_or_default();
-    let mut markdown = render_markdown_with_leagues(entries, rows, league_moves, generated);
-    let mut html = render_html_with_leagues(entries, rows, league_moves, generated);
+    let mut markdown = render_markdown_with_changes(entries, skipped, changes, generated);
+    let mut html = render_html_with_changes(entries, skipped, changes, generated);
     if let Some(note) = note {
         markdown = markdown_with_note(&markdown, note);
         html = html_with_note(&html, note);
@@ -145,9 +187,10 @@ pub fn write_reports_noted(
     };
     write_atomic(&paths.markdown, markdown.as_bytes())?;
     write_atomic(&paths.html, html.as_bytes())?;
-    if skipped.is_some() {
+    if let Some(still_due) = still_due {
+        let is_new = |row: &&SkippedRow| !skipped.iter().any(|new| new.is_same_event(row));
         let mut jsonl = String::new();
-        for row in rows {
+        for row in skipped.iter().chain(still_due.iter().filter(is_new)) {
             jsonl.push_str(&to_json_line(row)?);
             jsonl.push('\n');
         }
@@ -365,6 +408,25 @@ fn team_label(team: &Value) -> String {
         .map_or_else(|| "None".to_owned(), display_value)
 }
 
+/// The club a player was released by, and where he is now or why he had to go.
+fn released_from(entry: &LogRecord) -> String {
+    let club = &entry.from_team;
+    let signing = entry.native_metadata.get(MADE_ROOM_FOR);
+    let to = &entry.to_team;
+    let joined = entry.to_team_id == 0 && !is_non_club(to);
+    match entry.transfer_type.as_str() {
+        MADE_ROOM => {
+            let signing = signing.map_or_else(|| "a signing".to_owned(), display_value);
+            format!("{club} (full, made room for {signing})")
+        }
+        "squad_release" => format!("{club} (no longer in the squad)"),
+        _ if casefold(to) == "retired" => format!("{club} (retired)"),
+        "loan" if joined => format!("{club} (on loan at {to})"),
+        _ if joined => format!("{club} (joined {to})"),
+        _ => club.clone(),
+    }
+}
+
 fn generated_label(generated: DateTime<Utc>) -> String {
     generated.format("%Y-%m-%d %H:%M UTC").to_string()
 }
@@ -465,14 +527,14 @@ pub fn render_markdown(
     skipped: &[SkippedRow],
     generated: DateTime<Utc>,
 ) -> String {
-    render_markdown_with_leagues(entries, skipped, &[], generated)
+    render_markdown_with_changes(entries, skipped, &ClubChanges::default(), generated)
 }
 
-/// [`render_markdown`] with the league changes of the run.
-pub fn render_markdown_with_leagues(
+/// [`render_markdown`] with the other changes of the run.
+pub fn render_markdown_with_changes(
     entries: &[LogRecord],
     skipped: &[SkippedRow],
-    league_moves: &[LeagueMove],
+    changes: &ClubChanges,
     generated: DateTime<Utc>,
 ) -> String {
     let now = generated_label(generated);
@@ -480,15 +542,15 @@ pub fn render_markdown_with_leagues(
     let skipped_lines = skipped_markdown(skipped);
     if sections.all.is_empty() {
         let mut lines = vec![
-            format!("## ⚽ {REPORT_TITLE}"),
+            format!("## ⚽ FL Daily Edit · {REPORT_TITLE}"),
             String::new(),
             format!("**Generated:** `{now}`"),
             String::new(),
         ];
-        if league_moves.is_empty() {
+        if changes.is_empty() {
             lines.push("> No save changes were needed in this run.".to_owned());
         } else {
-            lines.extend(league_markdown(league_moves));
+            lines.extend(changes.markdown());
         }
         if !skipped_lines.is_empty() {
             lines.push(String::new());
@@ -500,7 +562,7 @@ pub fn render_markdown_with_leagues(
 
     let m = sections.metrics();
     let mut md = vec![
-        format!("## ⚽ {REPORT_TITLE}"),
+        format!("## ⚽ FL Daily Edit · {REPORT_TITLE}"),
         format!("**Generated:** `{now}`"),
         String::new(),
         "### Run overview".to_owned(),
@@ -567,7 +629,7 @@ pub fn render_markdown_with_leagues(
                 "| {status} | **{}** | `{}` | {} | {} | {}% |",
                 cell(&entry.player_name),
                 cell(&entry.position),
-                cell(&entry.from_team),
+                cell(&released_from(entry)),
                 cell(&native_metadata_summary(entry)),
                 fmt_percent0(entry.confidence),
             ));
@@ -619,7 +681,7 @@ pub fn render_markdown_with_leagues(
         md.push(String::new());
     }
 
-    md.extend(league_markdown(league_moves));
+    md.extend(changes.markdown());
     md.extend(skipped_lines);
     format!("{}\n", md.join("\n"))
 }
@@ -785,14 +847,14 @@ pub fn render_html(
     skipped: &[SkippedRow],
     generated: DateTime<Utc>,
 ) -> String {
-    render_html_with_leagues(entries, skipped, &[], generated)
+    render_html_with_changes(entries, skipped, &ClubChanges::default(), generated)
 }
 
-/// [`render_html`] with the league changes of the run.
-pub fn render_html_with_leagues(
+/// [`render_html`] with the other changes of the run.
+pub fn render_html_with_changes(
     entries: &[LogRecord],
     skipped: &[SkippedRow],
-    league_moves: &[LeagueMove],
+    changes: &ClubChanges,
     generated: DateTime<Utc>,
 ) -> String {
     let now = generated_label(generated);
@@ -826,7 +888,7 @@ pub fn render_html_with_leagues(
             badge(entry, false, false, true),
             value(&entry.player_name, "Unknown"),
             value(&entry.position, "-"),
-            value(&entry.from_team, "-"),
+            value(&released_from(entry), "-"),
             value(&native_metadata_summary(entry), "-"),
             fmt_percent0(entry.confidence),
         ));
@@ -910,17 +972,17 @@ pub fn render_html_with_leagues(
             &captain_rows,
         )
     };
-    let empty_state = if sections.all.is_empty() && league_moves.is_empty() {
+    let empty_state = if sections.all.is_empty() && changes.is_empty() {
         "<section class=\"empty\"><strong>Everything already current.</strong><p>No save changes were needed in this run.</p></section>"
     } else {
         ""
     };
-    // League changes follow the captain changes in the page.
-    let captain_section = format!("{captain_section}{}", league_html(league_moves));
+    // The other changes follow the captain changes in the page.
+    let captain_section = format!("{captain_section}{}", changes.html());
     let skipped_section = skipped_html(skipped);
 
     format!(
-        "<!DOCTYPE html>\n<html lang=\"en\">\n<head>\n<meta charset=\"UTF-8\">\n<meta name=\"viewport\" content=\"width=device-width, initial-scale=1.0\">\n<title>{title}</title>\n<style>\n{HTML_STYLE}</style>\n</head>\n<body>\n  <main class=\"shell\">\n    <header class=\"masthead\"><p class=\"kicker\">FL26 · verified sync</p><h1>{title}</h1><p class=\"generated\">Generated {now} · {total} save changes</p></header>\n    <section class=\"summary\" aria-label=\"Run summary\">\n      <div class=\"metric\"><strong>{club}</strong><span>Club transfers</span></div>\n      <div class=\"metric\"><strong>{releases}</strong><span>Releases</span></div>\n      <div class=\"metric\"><strong>{permanent}</strong><span>Permanent moves</span></div>\n      <div class=\"metric\"><strong>{loans}</strong><span>Loans / returns</span></div>\n      <div class=\"metric\"><strong>{shirts}</strong><span>Shirt numbers changed</span></div>\n      <div class=\"metric\"><strong>{captains}</strong><span>Captains changed</span></div>\n      <div class=\"metric\"><strong>{dry}</strong><span>Dry-run</span></div>\n    </section>\n    <p class=\"action-line\">Roster actions · <strong>{moves}</strong> direct moves · <strong>{signings}</strong> signings · <strong>{releases}</strong> releases</p>\n    {transfer_section}{release_section}{shirt_section}{captain_section}{empty_state}{skipped_section}\n  </main>\n</body>\n</html>\n",
+        "<!DOCTYPE html>\n<html lang=\"en\">\n<head>\n<meta charset=\"UTF-8\">\n<meta name=\"viewport\" content=\"width=device-width, initial-scale=1.0\">\n<title>FL Daily Edit · {title}</title>\n<style>\n{HTML_STYLE}</style>\n</head>\n<body>\n  <main class=\"shell\">\n    <header class=\"masthead\"><p class=\"kicker\">FL Daily Edit · verified sync</p><h1>{title}</h1><p class=\"generated\">Generated {now} · {total} save changes</p></header>\n    <section class=\"summary\" aria-label=\"Run summary\">\n      <div class=\"metric\"><strong>{club}</strong><span>Club transfers</span></div>\n      <div class=\"metric\"><strong>{releases}</strong><span>Releases</span></div>\n      <div class=\"metric\"><strong>{permanent}</strong><span>Permanent moves</span></div>\n      <div class=\"metric\"><strong>{loans}</strong><span>Loans / returns</span></div>\n      <div class=\"metric\"><strong>{shirts}</strong><span>Shirt numbers changed</span></div>\n      <div class=\"metric\"><strong>{captains}</strong><span>Captains changed</span></div>\n      <div class=\"metric\"><strong>{dry}</strong><span>Dry-run</span></div>\n    </section>\n    <p class=\"action-line\">Roster actions · <strong>{moves}</strong> direct moves · <strong>{signings}</strong> signings · <strong>{releases}</strong> releases</p>\n    {transfer_section}{release_section}{shirt_section}{captain_section}{empty_state}{skipped_section}\n  </main>\n</body>\n</html>\n",
         total = m.total_changes,
         club = m.club_transfers,
         releases = m.releases,
@@ -1133,6 +1195,46 @@ mod tests {
         assert!(cases == 0 || cases == 4, "partial edge fixtures");
     }
 
+    #[test]
+    fn a_release_says_where_the_player_is_or_why_he_had_to_go() {
+        let from = |kind: &str, to: &str, to_id: u32, metadata: Value| {
+            let entry: LogRecord = serde_json::from_value(serde_json::json!({
+                "player_name": "P", "from_team": "Alpha", "from_team_id": 10, "to_team": to,
+                "to_team_id": to_id, "transfer_type": kind, "roster_action": "release",
+                "native_metadata": metadata,
+            }))
+            .unwrap();
+            let generated = Utc.with_ymd_and_hms(2026, 10, 24, 22, 25, 55).unwrap();
+            let shown = released_from(&entry);
+            let entries = [entry];
+            assert!(render_markdown(&entries, &[], generated).contains(&format!("| {shown} |")));
+            assert!(render_html(&entries, &[], generated).contains(&format!("<td>{shown}</td>")));
+            shown
+        };
+        let none = || Value::Null;
+        assert_eq!(from("transfer", "Free Agent", 0, none()), "Alpha");
+        assert_eq!(from("transfer", "Beta", 20, none()), "Alpha");
+        assert_eq!(
+            from("transfer", "Widzew", 0, none()),
+            "Alpha (joined Widzew)"
+        );
+        assert_eq!(
+            from("loan", "Widzew", 0, none()),
+            "Alpha (on loan at Widzew)"
+        );
+        assert_eq!(
+            from("squad_release", "Free Agent", 0, none()),
+            "Alpha (no longer in the squad)"
+        );
+        assert_eq!(from("transfer", "Retired", 0, none()), "Alpha (retired)");
+        assert_eq!(from("transfer", "Unattached", 0, none()), "Alpha");
+        let signing = serde_json::json!({ MADE_ROOM_FOR: "New Signing" });
+        assert_eq!(
+            from(MADE_ROOM, "Free Agent", 0, signing),
+            "Alpha (full, made room for New Signing)"
+        );
+    }
+
     fn row(reason: &str, relevant: bool, date: &str) -> SkippedRow {
         SkippedRow {
             player_name: "P".to_owned(),
@@ -1227,7 +1329,7 @@ mod tests {
     #[test]
     fn league_changes_get_their_own_section_without_touching_the_rest() {
         let generated = Utc.with_ymd_and_hms(2026, 10, 24, 22, 25, 55).unwrap();
-        let moves = vec![
+        let leagues = vec![
             LeagueMove {
                 club: "Hull City".into(),
                 from: "Championship".into(),
@@ -1241,17 +1343,9 @@ mod tests {
                 dry_run: true,
             },
         ];
-        // No moves: the established layout, byte for byte.
-        assert_eq!(
-            render_markdown_with_leagues(&[], &[], &[], generated),
-            render_markdown(&[], &[], generated)
-        );
-        assert_eq!(
-            render_html_with_leagues(&[], &[], &[], generated),
-            render_html(&[], &[], generated)
-        );
+        let changes = ClubChanges { leagues };
 
-        let markdown = render_markdown_with_leagues(&[], &[], &moves, generated);
+        let markdown = render_markdown_with_changes(&[], &[], &changes, generated);
         assert!(markdown.contains("### League changes (2)"), "{markdown}");
         assert!(
             markdown.contains("| 🔁 Moved | **Hull City** | Championship | Premier League |"),
@@ -1266,7 +1360,7 @@ mod tests {
             "a league-only run did change the save"
         );
 
-        let html = render_html_with_leagues(&[], &[], &moves, generated);
+        let html = render_html_with_changes(&[], &[], &changes, generated);
         assert!(html.contains("League changes"), "{html}");
         assert!(html.contains("<strong>Hull City</strong>"), "{html}");
         assert!(

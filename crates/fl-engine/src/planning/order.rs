@@ -1,7 +1,8 @@
 //! The one canonical event order.
 //!
-//! Dated events apply chronologically (same-day events by their timestamp),
-//! undated events after every dated one, and shirt-number observations last.
+//! Dated events apply in the order they take effect (same-day events by their
+//! timestamp), undated events after every dated one, and shirt-number
+//! observations last.
 //! Ties keep input order (the sorts are stable). The date key and the
 //! shirt-observation key agree because shirt observations are never dated.
 
@@ -15,7 +16,7 @@ type EventKey = (bool, bool, DateTime<Utc>);
 
 /// Sort key of one event.
 pub fn event_order_key(transfer: &Transfer) -> impl Ord + use<> {
-    let parsed = parse_iso_datetime(&transfer.date);
+    let parsed = parse_iso_datetime(transfer.effective_date());
     let key: EventKey = (
         transfer.transfer_type == TransferType::ShirtNumberUpdate,
         parsed.is_none(),

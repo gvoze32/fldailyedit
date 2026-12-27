@@ -13,12 +13,12 @@ use futures_util::future::join_all;
 use serde_json::{Map, Value, json};
 
 use crate::dates::{format_utc_iso, parse_strict_iso_datetime};
+use crate::fotmob::page::{fetch_league, league_page_url};
 use crate::fotmob::{DEFAULT_HEADERS, FotmobError};
 use crate::http::{HttpClient, HttpError, Request, RetryPolicy};
 use crate::lenient::{finite_number, is_truthy, lenient_int, str_or_empty};
 use crate::model::{SquadSnapshot, TacticalUpdate};
 
-pub const LEAGUE_URL: &str = "https://www.fotmob.com/api/data/leagues";
 const CACHE_VERSION: i64 = 1;
 const CACHE_TTL: Duration = Duration::hours(20);
 const CACHE_MAX_AGE: Duration = Duration::days(60);
@@ -26,7 +26,7 @@ const MIN_MATCHES: u32 = 3;
 const MIN_LEAGUE_TEAMS: usize = 8;
 const REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(25);
 
-/// Current-season team aggregates supplied by FotMob's league stats endpoint.
+/// Current-season team aggregates linked from FotMob's league pages.
 const METRICS: [(&str, &str); 5] = [
     ("possession", "possession_percentage_team"),
     ("passes", "accurate_pass_team"),
@@ -150,7 +150,8 @@ fn league_stat_urls(payload: &Value) -> (String, Vec<(&'static str, String)>) {
     (season, urls)
 }
 
-pub(crate) async fn get_object(client: &HttpClient, url: &str) -> Result<Value, FotmobError> {
+/// One statistics table (`data.fotmob.com`).
+async fn get_object(client: &HttpClient, url: &str) -> Result<Value, FotmobError> {
     let request = Request::get(url)
         .headers(DEFAULT_HEADERS)
         .timeout(REQUEST_TIMEOUT);
@@ -175,8 +176,7 @@ async fn fetch_league_entry(
     league_id: i64,
     now: DateTime<Utc>,
 ) -> Result<Value, FotmobError> {
-    let league_url = format!("{LEAGUE_URL}?id={league_id}&ccode3=GBR");
-    let league_payload = get_object(client, &league_url).await?;
+    let league_payload = fetch_league(client, league_id).await?;
     let (season, stat_urls) = league_stat_urls(&league_payload);
     if stat_urls.is_empty() {
         return Err(FotmobError::Incomplete(format!(
@@ -212,7 +212,7 @@ async fn fetch_league_entry(
         .into_iter()
         .map(|(id, metrics)| (id.to_string(), Value::Object(metrics)))
         .collect();
-    let mut source_urls = vec![league_url];
+    let mut source_urls = vec![league_page_url(league_id)];
     source_urls.extend(stat_urls.into_iter().map(|(_, url)| url));
     Ok(json!({
         "season": season,

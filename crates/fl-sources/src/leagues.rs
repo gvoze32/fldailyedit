@@ -1,25 +1,18 @@
 //! FotMob league membership: which league a team plays in this season, and
 //! which teams a league has this season.
 //!
-//! Both come from the endpoints the rest of the app already uses (team and
-//! league payloads), so a team's `primaryLeagueId` and a league's current
-//! table agree with what FotMob shows today. Anything that does not look
-//! like one plain, current-season league table is refused rather than guessed.
-
-use std::collections::BTreeMap;
+//! Both come from the pages the rest of the app already reads (clubs and
+//! leagues), so a team's `primaryLeagueId` and a league's current table agree
+//! with what FotMob shows today. Anything that does not look like one plain,
+//! current-season league table is refused rather than guessed.
 
 use futures_util::future::join_all;
-use futures_util::stream::{self, StreamExt};
 use serde_json::Value;
 
 use crate::fotmob::FotmobError;
+use crate::fotmob::page::fetch_league;
 use crate::http::HttpClient;
 use crate::lenient::{lenient_int, str_or_empty};
-use crate::tactics::{LEAGUE_URL, get_object};
-
-const TEAM_URL: &str = "https://www.fotmob.com/api/data/teams";
-/// Team pages fetched at the same time.
-const TEAM_CONCURRENCY: usize = 4;
 
 /// The league FotMob lists a team under right now.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -44,32 +37,6 @@ pub fn parse_team_league(team_id: i64, payload: &Value) -> Option<TeamLeague> {
     })
 }
 
-/// Current league of each of `team_ids`, in request order. A team whose page
-/// cannot be read or names no league is left out (the caller decides what a
-/// thin sample is worth); only cancellation is an error.
-pub async fn fetch_team_leagues(
-    client: &HttpClient,
-    team_ids: &[i64],
-) -> Result<Vec<TeamLeague>, FotmobError> {
-    let results: Vec<(i64, Result<Value, FotmobError>)> = stream::iter(team_ids.iter().copied())
-        .map(|team_id| async move {
-            let url = format!("{TEAM_URL}?id={team_id}");
-            (team_id, get_object(client, &url).await)
-        })
-        .buffered(TEAM_CONCURRENCY)
-        .collect()
-        .await;
-    let mut leagues = Vec::with_capacity(results.len());
-    for (team_id, result) in results {
-        match result {
-            Ok(payload) => leagues.extend(parse_team_league(team_id, &payload)),
-            Err(FotmobError::Cancelled) => return Err(FotmobError::Cancelled),
-            Err(error) => tracing::warn!("FotMob team {team_id} has no league info: {error}"),
-        }
-    }
-    Ok(leagues)
-}
-
 /// A league's teams for the current season.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LeagueTeams {
@@ -77,8 +44,8 @@ pub struct LeagueTeams {
     pub name: String,
     pub country: String,
     pub season: String,
-    /// FotMob team id → team name.
-    pub teams: BTreeMap<i64, String>,
+    /// FotMob team id and team name, the leaders first.
+    pub teams: Vec<(i64, String)>,
 }
 
 /// The teams of a plain league table. Refused: a season that is not the
@@ -122,14 +89,14 @@ pub fn parse_league_teams(payload: &Value) -> Result<LeagueTeams, String> {
         .and_then(Value::as_array)
         .filter(|rows| !rows.is_empty())
         .ok_or_else(|| format!("league {league_id} has an empty table"))?;
-    let mut teams = BTreeMap::new();
+    let mut teams = Vec::with_capacity(rows.len());
     for row in rows {
         let id = row
             .get("id")
             .and_then(lenient_int)
             .filter(|id| *id > 0)
             .ok_or_else(|| format!("league {league_id} table row without a team id"))?;
-        teams.insert(id, str_or_empty(row.get("name")).trim().to_owned());
+        teams.push((id, str_or_empty(row.get("name")).trim().to_owned()));
     }
     Ok(LeagueTeams {
         league_id,
@@ -146,8 +113,7 @@ async fn fetch_league_teams(
     client: &HttpClient,
     league_id: i64,
 ) -> Result<LeagueTeams, FotmobError> {
-    let url = format!("{LEAGUE_URL}?id={league_id}&ccode3=GBR");
-    let payload = get_object(client, &url).await?;
+    let payload = fetch_league(client, league_id).await?;
     parse_league_teams(&payload).map_err(FotmobError::Incomplete)
 }
 
@@ -185,8 +151,8 @@ mod tests {
         assert_eq!(parsed.league_id, 47);
         assert_eq!(parsed.country, "ENG");
         assert_eq!(
-            parsed.teams.into_iter().collect::<Vec<_>>(),
-            vec![(8667, "Hull City".to_owned()), (9825, "Arsenal".to_owned())]
+            parsed.teams,
+            [(9825, "Arsenal".to_owned()), (8667, "Hull City".to_owned())]
         );
     }
 

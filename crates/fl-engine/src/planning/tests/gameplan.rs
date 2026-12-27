@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 
 use chrono::NaiveDate;
-use fl_sources::model::{CaptainUpdate, TacticalUpdate, Transfer};
+use fl_sources::model::{CaptainUpdate, SquadSnapshot, TacticalUpdate, Transfer};
 
 use super::support::*;
 use crate::planning::{
@@ -57,6 +57,22 @@ fn captain_planner_requires_validated_club_and_roster_match() {
     assert_eq!(planned[0].team_id, 101);
     assert_eq!(planned[0].player_id, 1002);
     assert_eq!(planned[0].matched_player_name, "Captain Player");
+}
+
+/// The marker is from the last match. He may have left since.
+#[test]
+fn a_captain_the_club_no_longer_has_is_nobody() {
+    let matcher = matcher(&[("Captain Player", 1002)], &[("Example FC", 101)]);
+    let planned = plan_captain_updates(
+        &[captain("Example FC", 42, "Captain Player", Some(987))],
+        &matcher,
+        &RosterMap::from([(101, vec![1003])]),
+        &club_set(&[101]),
+        &HashMap::from([(42, 101)]),
+        80.0,
+        &HashMap::new(),
+    );
+    assert_eq!(planned, []);
 }
 
 // py: test_captain_planner_prefers_resolved_fotmob_identity_over_name
@@ -203,25 +219,22 @@ fn pending_provider_events_are_reported_with_reason_and_relevance() {
 // py: test_gameplan_formations_require_supported_shapes_and_unambiguous_mapping
 #[test]
 fn gameplan_formations_require_supported_shapes_and_unambiguous_mapping() {
-    let shape = |team_id: i64, formation: &str, complete: bool| {
-        let mut snapshot = snapshot(&format!("Team {team_id}"), team_id, Vec::new());
-        snapshot.complete = complete;
-        snapshot.formation = Some(formation.to_owned());
-        snapshot
+    let shape = |team_id: i64, formation: &str| SquadSnapshot {
+        formation: Some(formation.to_owned()),
+        ..snapshot(&format!("Team {team_id}"), team_id, Vec::new())
     };
     let snapshots = [
-        shape(42, "04-2-03-1", true),
-        shape(43, "4-3-3", false),
-        shape(44, "2-4-4", true),
-        shape(45, "4-3-3", true),
-        shape(46, "4-4-2", true),
-        shape(46, "4-2-3-1", true),
+        shape(42, "04-2-03-1"),
+        shape(44, "2-4-4"),
+        shape(45, "4-3-3"),
+        shape(46, "4-4-2"),
+        shape(46, "4-2-3-1"),
     ];
 
     let planned = plan_gameplan_formations(
         &snapshots,
-        &club_set(&[101, 102, 103, 104]),
-        &HashMap::from([(42, 101), (43, 102), (44, 103), (46, 104)]),
+        &club_set(&[101, 103, 104]),
+        &HashMap::from([(42, 101), (44, 103), (46, 104)]),
     );
 
     assert_eq!(planned, [(101, "4-2-3-1".to_owned())]);

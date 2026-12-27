@@ -209,12 +209,11 @@ fn link_free_metadata(path: &Path) -> Result<fs::Metadata, SaveFileError> {
 }
 
 /// Refuse a save that sits inside the game installation: either below the
-/// selected `game_root`, or below any folder that looks like an installation
-/// (holds `download/*.cpk`).
+/// selected `game_root`, or below any folder a game is installed in.
 pub fn reject_game_root_save(path: &Path, game_root: Option<&Path>) -> Result<(), SaveFileError> {
     let candidate = normalize(path);
     if let Some(root) = game_root {
-        let root = normalize(root);
+        let root = normalize(&discover::installation(root));
         if !root.as_os_str().is_empty() && starts_with_fold(&candidate, &root) {
             return Err(SaveFileError::InsideGame(path.to_path_buf()));
         }
@@ -222,22 +221,11 @@ pub fn reject_game_root_save(path: &Path, game_root: Option<&Path>) -> Result<()
     if candidate
         .ancestors()
         .skip(1)
-        .any(|ancestor| !ancestor.as_os_str().is_empty() && looks_like_game_root(ancestor))
+        .any(|ancestor| !ancestor.as_os_str().is_empty() && discover::is_installation(ancestor))
     {
         return Err(SaveFileError::InsideGame(path.to_path_buf()));
     }
     Ok(())
-}
-
-fn looks_like_game_root(folder: &Path) -> bool {
-    fs::read_dir(folder.join("download")).is_ok_and(|entries| {
-        entries.filter_map(|e| e.ok()).any(|entry| {
-            entry
-                .path()
-                .extension()
-                .is_some_and(|ext| ext.eq_ignore_ascii_case("cpk"))
-        })
-    })
 }
 
 /// Canonical form when the path exists; otherwise the lexically cleaned path.
@@ -351,7 +339,7 @@ pub fn inspect_save(path: &Path) -> Result<SaveInfo, InspectError> {
 /// What a chosen game folder offers.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GameFolder {
-    /// Database archives in precedence order (`data_extra.cpk` first).
+    /// Database archives in precedence order.
     pub archives: Vec<PathBuf>,
 }
 
@@ -361,7 +349,7 @@ impl GameFolder {
     }
 }
 
-/// Look for `download/*.cpk` below `folder`.
+/// Look for the game's archives in `folder`.
 pub fn check_game_folder(folder: &Path) -> GameFolder {
     GameFolder {
         archives: discover::find_game_cpks(folder),
@@ -375,19 +363,8 @@ pub fn detect_game_folder() -> Option<PathBuf> {
 }
 
 pub fn detect_game_folder_with(env: Env<'_>) -> Option<PathBuf> {
-    let first = discover::discover_game_cpks_with(None, env)
-        .into_iter()
-        .next()?;
-    let download = first.parent()?;
-    let root = if download
-        .file_name()
-        .is_some_and(|name| name.eq_ignore_ascii_case("download"))
-    {
-        download.parent()?
-    } else {
-        download
-    };
-    Some(root.to_path_buf())
+    let archives = discover::discover_game_cpks_with(None, env);
+    Some(discover::installation(archives.first()?.parent()?))
 }
 
 #[cfg(test)]
@@ -549,6 +526,21 @@ mod tests {
         assert_eq!(resolve_save_file(&ok, Some(&game)).unwrap(), ok);
     }
 
+    #[test]
+    fn the_whole_installation_is_rejected_when_one_of_its_folders_was_chosen() {
+        let dir = tempfile::tempdir().unwrap();
+        let game = dir.path().join("eFootball PES 2021");
+        touch(&game.join("Data/dt10_x64.cpk"));
+        let inside = game.join("save").join(SAVE_FILE_NAME);
+        touch(&inside);
+        for chosen in [None, Some(&game), Some(&game.join("Data"))] {
+            assert!(matches!(
+                resolve_save_file(&inside, chosen.map(PathBuf::as_path)),
+                Err(SaveFileError::InsideGame(_))
+            ));
+        }
+    }
+
     #[cfg(unix)]
     #[test]
     fn links_are_refused() {
@@ -580,6 +572,20 @@ mod tests {
             Some(game.as_path())
         );
         assert_eq!(detect_game_folder_with(&|_| None), None);
+
+        // PES 2021 as Steam installs it, before its first data pack.
+        let steam = tempfile::tempdir().unwrap();
+        let pes = steam
+            .path()
+            .join("Steam/steamapps/common/eFootball PES 2021");
+        touch(&pes.join("Data/dt10_x64.cpk"));
+        touch(&pes.join("Data/dt00_x64.cpk"));
+        let env = env_of(&[("PROGRAMFILES(X86)", steam.path())]);
+        assert_eq!(
+            detect_game_folder_with(&env).as_deref(),
+            Some(pes.as_path())
+        );
+        assert_eq!(check_game_folder(&pes).archives.len(), 2);
     }
 
     #[test]

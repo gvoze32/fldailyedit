@@ -19,8 +19,8 @@ use fl_text::{TokenSetIndex, fold_text, fuzz, name_tokens};
 
 use super::position::{self, Position};
 use super::{
-    MATCH_THRESHOLD_PLAYER, MatchStatus, PlayerAttrs, PlayerMatch, PlayerQuery, ScoreContext,
-    nationality,
+    KnownNames, MATCH_THRESHOLD_PLAYER, MatchStatus, PlayerAttrs, PlayerFacts, PlayerMatch,
+    PlayerQuery, ScoreContext, Words, nationality,
 };
 
 /// Every name that could reach the threshold after the metadata bonuses
@@ -52,6 +52,9 @@ struct Attr {
     nationality: String,
     /// 0 = unknown.
     age: u32,
+    native_position: Option<Position>,
+    countries: &'static [&'static str],
+    height: u32,
 }
 
 /// Query metadata, parsed once per match.
@@ -87,6 +90,10 @@ pub(super) struct PlayerDb {
     by_norm: HashMap<String, Vec<PlayerRecord>>,
     index: TokenSetIndex,
     names_by_id: HashMap<u32, Vec<(String, String)>>,
+    known_names: HashMap<u32, KnownNames>,
+    ids_by_word: HashMap<String, Vec<u32>>,
+    /// [`Words::key`] of the full names → players.
+    ids_by_words: HashMap<String, Vec<u32>>,
     attrs: HashMap<u32, Attr>,
     no_names: Vec<(String, String)>,
 }
@@ -116,6 +123,32 @@ impl PlayerDb {
             }
             names_by_id.entry(id).or_default().push((norm, name));
         }
+        let mut ids: Vec<u32> = names_by_id.keys().copied().collect();
+        ids.sort_unstable();
+        let mut known_names: HashMap<u32, KnownNames> = HashMap::with_capacity(ids.len());
+        let mut ids_by_word: HashMap<String, Vec<u32>> = HashMap::new();
+        let mut ids_by_words: HashMap<String, Vec<u32>> = HashMap::new();
+        for id in ids {
+            let (other_name, shirt_name) = attrs
+                .get(&id)
+                .map_or(("", ""), |attr| (&attr.other_name, &attr.shirt_name));
+            let names = names_by_id[&id].iter().map(|(_, name)| name.as_str());
+            let known = KnownNames::new(names.chain([other_name]), shirt_name);
+            // Ids come in order, so a player who is in a list already is last.
+            let add = |index: &mut HashMap<String, Vec<u32>>, key: String| {
+                let ids = index.entry(key).or_default();
+                if ids.last() != Some(&id) {
+                    ids.push(id);
+                }
+            };
+            for words in known.full() {
+                add(&mut ids_by_words, words.key());
+                for word in words.iter() {
+                    add(&mut ids_by_word, word.to_owned());
+                }
+            }
+            known_names.insert(id, known);
+        }
         let attrs = attrs
             .into_iter()
             .map(|(id, attr)| {
@@ -125,6 +158,9 @@ impl PlayerDb {
                         position: Position::parse(&attr.position),
                         nationality: fold_text(&attr.nationality),
                         age: attr.age,
+                        native_position: Position::parse(&attr.native_position),
+                        countries: attr.countries,
+                        height: attr.height,
                     },
                 )
             })
@@ -133,6 +169,9 @@ impl PlayerDb {
             by_norm,
             index: TokenSetIndex::new(order),
             names_by_id,
+            known_names,
+            ids_by_word,
+            ids_by_words,
             attrs,
             no_names: Vec::new(),
         }
@@ -140,10 +179,6 @@ impl PlayerDb {
 
     pub(super) fn is_empty(&self) -> bool {
         self.index.names().is_empty()
-    }
-
-    pub(super) fn exact_candidates(&self, folded: &str) -> &[PlayerRecord] {
-        self.by_norm.get(folded).map_or(&[], Vec::as_slice)
     }
 
     pub(super) fn names_of(&self, id: u32) -> &[(String, String)] {
@@ -155,6 +190,31 @@ impl PlayerDb {
             .get(&id)
             .and_then(|attr| attr.position.as_ref())
             .map_or("", Position::key)
+    }
+
+    pub(super) fn known_names(&self, id: u32) -> Option<&KnownNames> {
+        self.known_names.get(&id)
+    }
+
+    pub(super) fn with_word(&self, word: &str) -> &[u32] {
+        self.ids_by_word.get(word).map_or(&[], Vec::as_slice)
+    }
+
+    pub(super) fn with_words(&self, words: &Words) -> &[u32] {
+        self.ids_by_words
+            .get(&words.key())
+            .map_or(&[], Vec::as_slice)
+    }
+
+    pub(super) fn facts(&self, id: u32) -> PlayerFacts<'_> {
+        self.attrs
+            .get(&id)
+            .map_or_else(PlayerFacts::default, |attr| PlayerFacts {
+                position: attr.position.as_ref().or(attr.native_position.as_ref()),
+                countries: attr.countries,
+                height: attr.height,
+                age: attr.age,
+            })
     }
 
     // ── metadata gates ────────────────────────────────────────────────────

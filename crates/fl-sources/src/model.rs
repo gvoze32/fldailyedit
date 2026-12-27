@@ -8,6 +8,8 @@ use std::fmt;
 
 use serde::{Deserialize, Serialize};
 
+use crate::leagues::TeamLeague;
+
 /// Lifecycle kind of a [`Transfer`]. The string form (`"free transfer"`,
 /// `"end of loan"`, ...) is what gets persisted and what logs and reports
 /// print.
@@ -109,6 +111,13 @@ pub struct Transfer {
     pub to_club: String,
     /// ISO date or timestamp exactly as the provider gave it ("" when unknown).
     pub date: String,
+    /// When the move takes effect, if that is on a later day than `date`: a
+    /// deal can be announced months ahead. "" otherwise.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub starts: String,
+    /// The day a loan ends, if the provider tells. "" otherwise.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub ends: String,
     pub transfer_type: TransferType,
     pub fee: String,
     /// Upper-case position label ("GK", "CB", ...), "" when unknown.
@@ -143,6 +152,8 @@ impl Default for Transfer {
             from_club: String::new(),
             to_club: String::new(),
             date: String::new(),
+            starts: String::new(),
+            ends: String::new(),
             transfer_type: TransferType::Transfer,
             fee: String::new(),
             position: String::new(),
@@ -166,6 +177,17 @@ impl Default for Transfer {
             transfer_id_transfermarkt: None,
             verification_status: VerificationStatus::Verified,
             infer_from_current_roster: false,
+        }
+    }
+}
+
+impl Transfer {
+    /// When the move takes effect: the day it starts, or else its date.
+    pub fn effective_date(&self) -> &str {
+        if self.starts.is_empty() {
+            &self.date
+        } else {
+            &self.starts
         }
     }
 }
@@ -242,6 +264,8 @@ pub fn merge_provenance_into(existing: &mut Transfer, duplicate: &Transfer) {
 /// duplicate (FotMob and Transfermarkt ids, Sortitoutsi id, shirt number,
 /// metadata), refine the event type, union provenance.
 pub fn merge_duplicate_into(existing: &mut Transfer, duplicate: &Transfer) {
+    fill_string(&mut existing.starts, &duplicate.starts);
+    fill_string(&mut existing.ends, &duplicate.ends);
     fill_string(&mut existing.position, &duplicate.position);
     fill_string(&mut existing.fee, &duplicate.fee);
     if existing.shirt_number.is_none_or(|v| v == 0)
@@ -430,24 +454,37 @@ pub fn adopt_event_type(target: &mut Transfer, duplicate: &Transfer) {
     }
 }
 
-/// One player entry from a complete current-squad payload.
+/// One player of a club's current squad.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct SquadMember {
     pub player_name: String,
     pub player_id_fotmob: Option<i64>,
+    /// The usual position.
     pub position: String,
+    /// Every position, the usual one first.
+    #[serde(default)]
+    pub positions: Vec<String>,
     pub nationality: String,
+    /// FotMob country code (`ENG`); empty = unknown.
+    #[serde(default)]
+    pub country: String,
+    /// Height in centimetres; 0 = unknown.
+    #[serde(default)]
+    pub height: u32,
     pub age: u32,
     pub shirt_number: Option<u32>,
 }
 
-/// Authoritative current-squad membership for one indexed club.
+/// Who is at a club today.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SquadSnapshot {
     pub club_name: String,
     pub team_id_fotmob: i64,
     pub members: Vec<SquadMember>,
     pub source_url: String,
+    /// The members are the whole squad. Otherwise the players of the last match
+    /// stand in for a squad FotMob does not show: they are at the club, and so
+    /// may be others.
     pub complete: bool,
     pub primary_league_id: Option<i64>,
     pub formation: Option<String>,
@@ -479,6 +516,57 @@ pub struct TacticalUpdate {
     pub source_urls: Vec<String>,
 }
 
+/// The teams of one competition, as listed on a club's page.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PageTable {
+    pub league_id: i64,
+    /// FotMob country code; `INT` for international competitions.
+    pub country: String,
+    /// `(FotMob id, name)`, in table order.
+    pub teams: Vec<(i64, String)>,
+}
+
+/// What a club's page tells about which club it is.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ClubPage {
+    pub team_id_fotmob: i64,
+    pub name: String,
+    /// The name FotMob uses where space is short (`Brighton`).
+    pub short_name: String,
+    /// FotMob country code (`ENG`); empty when the page names none.
+    pub country: String,
+    /// A women's team.
+    pub women: bool,
+    /// The league the club plays in.
+    pub league_id: Option<i64>,
+    /// The competitions the club plays in this season.
+    pub tables: Vec<PageTable>,
+    /// Clubs it has traded players with. FotMob's own list of clubs lacks many
+    /// of them.
+    pub partners: Vec<(i64, String)>,
+}
+
+impl ClubPage {
+    /// The league the club plays in, if its page names one.
+    pub fn league(&self) -> Option<TeamLeague> {
+        Some(TeamLeague {
+            team_id: self.team_id_fotmob,
+            league_id: self.league_id?,
+            country: self.country.clone(),
+        })
+    }
+}
+
+/// A requested club whose page gave no data.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnreadClub {
+    pub team_id_fotmob: i64,
+    /// Whether FotMob is known to have this club: its squad then exists but
+    /// was not seen. `false` for an id FotMob does not know.
+    pub exists: bool,
+    pub reason: String,
+}
+
 /// Everything one scrape produced.
 ///
 /// A plain struct: no side channel is lost by copying or slicing, and an
@@ -493,6 +581,13 @@ pub struct ScrapeResult {
     /// Provider events not yet effective (future-dated) or undated inside a
     /// bounded window. Never applied; surfaced so callers can report them.
     pub pending_transfers: Vec<Transfer>,
+    /// Undated or lone reports of transfers. No events, but they may bear out
+    /// what the live squads show.
+    pub reports: Vec<Transfer>,
+    /// What each club that was read says about itself.
+    pub club_pages: Vec<ClubPage>,
+    /// Requested clubs without data this time.
+    pub unread_clubs: Vec<UnreadClub>,
 }
 
 impl ScrapeResult {
@@ -513,6 +608,9 @@ impl ScrapeResult {
         self.roster_updates.extend(other.roster_updates);
         self.tactical_updates.extend(other.tactical_updates);
         self.pending_transfers.extend(other.pending_transfers);
+        self.reports.extend(other.reports);
+        self.club_pages.extend(other.club_pages);
+        self.unread_clubs.extend(other.unread_clubs);
     }
 }
 

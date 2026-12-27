@@ -7,7 +7,7 @@ use fl_sources::model::{Transfer, TransferType};
 use super::support::*;
 use crate::planning::{
     MatchedTransfer, PlannedRosterAction, RosterAction, RosterReader, Side,
-    dedupe_shirt_number_matches, plan_shirt_batch,
+    dedupe_shirt_number_matches, free_wanted_numbers, plan_shirt_batch,
 };
 
 const TEAM: u32 = 100;
@@ -220,4 +220,91 @@ fn dedupe_keeps_regular_events_first_and_winners_after() {
     let regular = club_match(10, 20, "2026-08-02", TransferType::Transfer, false);
     let out = dedupe_shirt_number_matches(vec![shirt.clone(), regular.clone()]);
     assert_eq!(out.kept, vec![regular, shirt]);
+}
+
+/// `(player, number)` of the updates that make way for `actions`, in a club
+/// with these players and numbers.
+fn made_way(players: &[(u32, u32)], actions: &[PlannedRosterAction]) -> Vec<(u32, u32)> {
+    let numbers = HashMap::from([(TEAM, players.iter().copied().collect())]);
+    free_wanted_numbers(actions, &numbers, &HashMap::new())
+        .iter()
+        .map(|planned| {
+            assert_eq!(planned.action, RosterAction::ShirtUpdate);
+            let item = &planned.matched;
+            (item.player_id.unwrap(), item.transfer.shirt_number.unwrap())
+        })
+        .collect()
+}
+
+#[test]
+fn whoever_holds_a_number_another_player_wears_now_gets_a_free_one() {
+    let players = [(1, 5), (2, 9), (3, 50), (4, 10)];
+    let actions = [shirt_action("Signing", 1, 9), shirt_action("Other", 4, 51)];
+    let way = made_way(&players, &actions);
+    assert_eq!(way, [(2, 52)], "50 is taken and 51 wanted");
+
+    // Together with that update nothing stands in the way.
+    let mut all = actions.to_vec();
+    all.push(shirt_action("Holder", way[0].0, way[0].1));
+    let statuses = classify(&Reader::one(&players), &all, &HashSet::new());
+    assert!(statuses.iter().all(|status| status.2.is_empty()));
+}
+
+#[test]
+fn a_number_is_only_taken_from_somebody_without_an_update_of_his_own() {
+    // The holder moves to another number himself.
+    let swap = [shirt_action("A", 1, 9), shirt_action("B", 2, 5)];
+    assert_eq!(made_way(&[(1, 5), (2, 9)], &swap), []);
+    // Two players are said to wear it: nobody knows who does.
+    let doubtful = [shirt_action("A", 1, 9), shirt_action("B", 2, 9)];
+    assert_eq!(made_way(&[(1, 5), (2, 6), (3, 9)], &doubtful), []);
+    // The holder leaves the club anyway.
+    let mut leaves = shirt_action("C", 3, 9);
+    leaves.action = RosterAction::Release;
+    leaves.matched.to = Side::Outside;
+    let actions = [leaves, shirt_action("A", 1, 9)];
+    assert_eq!(made_way(&[(1, 5), (3, 9)], &actions), []);
+    // Or he makes room for somebody who joins.
+    let mut joins = shirt_action("D", 4, 20);
+    joins.action = RosterAction::Move;
+    joins.overflow_player_id = Some(3);
+    let actions = [joins, shirt_action("A", 1, 9)];
+    assert_eq!(made_way(&[(1, 5), (3, 9)], &actions), []);
+}
+
+/// FotMob has one number for two players of the club at times. Then neither
+/// gets it, but what either wears now is still no longer his.
+#[test]
+fn a_number_listed_twice_does_not_hold_up_the_others() {
+    let players = [(1, 5), (2, 22), (3, 6)];
+    let actions = [
+        shirt_action("A", 1, 22),
+        shirt_action("B", 2, 30),
+        shirt_action("C", 3, 30),
+    ];
+    let way = made_way(&players, &actions);
+    assert_eq!(way, [(2, 50)]);
+
+    let mut all = actions.to_vec();
+    all.push(shirt_action("B", way[0].0, way[0].1));
+    let statuses = classify(&Reader::one(&players), &all, &HashSet::new());
+    let reasons: Vec<&str> = statuses.iter().map(|status| status.2.as_str()).collect();
+    let twice = "duplicate_shirt_number:30";
+    assert_eq!(reasons, ["", twice, twice, ""]);
+
+    // One of them wears it already, and keeps it.
+    let players = [(1, 5), (2, 7), (3, 28)];
+    let actions = [
+        shirt_action("A", 1, 7),
+        shirt_action("B", 2, 28),
+        shirt_action("C", 3, 28),
+    ];
+    assert_eq!(made_way(&players, &actions), [(2, 50)]);
+}
+
+#[test]
+fn several_holders_of_one_number_get_different_ones() {
+    let players = [(1, 5), (2, 9), (3, 9), (4, 9), (5, 9), (6, 9)];
+    let way = made_way(&players, &[shirt_action("Signing", 1, 9)]);
+    assert_eq!(way, [(2, 50), (3, 51), (4, 52), (5, 53), (6, 54)]);
 }

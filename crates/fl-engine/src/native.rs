@@ -127,6 +127,9 @@ pub fn load_native(
         None,
         &mut warnings,
     );
+    // An archive nobody can read is tried for each database.
+    let mut told = HashSet::new();
+    warnings.retain(|warning| told.insert(warning.clone()));
     NativeData {
         player_bin,
         team_bin,
@@ -200,6 +203,19 @@ mod tests {
         let data = load_native(None, &NativeFiles::default(), &HashSet::new());
         assert!(data.player_bin.is_none() && data.team_bin.is_none());
         assert_eq!(data.transfer_metadata(1), json!({}));
+    }
+
+    #[test]
+    fn an_archive_nobody_can_read_is_reported_once() {
+        let game = tempfile::tempdir().unwrap();
+        let archive = game.path().join("download/dt80_700E_x64.cpk");
+        std::fs::create_dir_all(archive.parent().unwrap()).unwrap();
+        std::fs::write(&archive, b"not an archive").unwrap();
+        let root = Some(game.path());
+        let data = load_native(root, &NativeFiles::default(), &HashSet::new());
+        assert!(data.player_bin.is_none() && data.team_bin.is_none());
+        assert_eq!(data.warnings.len(), 1, "{:?}", data.warnings);
+        assert!(data.warnings[0].contains("dt80_700E_x64.cpk"));
     }
 
     #[test]

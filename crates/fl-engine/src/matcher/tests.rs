@@ -25,6 +25,7 @@ fn with_attrs(records: &[(&str, u32)], attrs: &[(u32, &str, &str, u32)]) -> Name
                         position: position.to_owned(),
                         nationality: nationality.to_owned(),
                         age,
+                        ..PlayerAttrs::default()
                     },
                 )
             })

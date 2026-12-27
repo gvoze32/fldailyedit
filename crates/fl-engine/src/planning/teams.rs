@@ -7,6 +7,7 @@ use fl_text::{NON_CLUB_LABELS, casefold, strip};
 
 use super::ports::{ClubIdentity, Resolution, TeamMatcher};
 use super::types::Side;
+use crate::club_names::is_team_of;
 
 /// A club-name match at or above this confidence is trusted outright.
 pub const STRONG_TEAM_NAME_SCORE: f64 = 98.0;
@@ -71,21 +72,12 @@ fn resolve_identity_team(
     let mut resolved_ids: Vec<u32> = Vec::new();
     let mut unsure = false;
     for name in names {
-        match identity.resolve_name(name) {
+        match identity.resolve_club(name, fotmob_id) {
             Resolution::Unresolved => unsure = true,
-            Resolution::Outside => {}
-            Resolution::Team(resolved) => {
-                let bound = identity.fotmob_for_pes(resolved);
-                if let (Some(fotmob_id), Some(bound)) = (fotmob_id, bound)
-                    && bound != fotmob_id
-                {
-                    // The name points at a save club already bound to another
-                    // provider club: a different (possibly reserve) club.
-                    unsure = true;
-                } else if !resolved_ids.contains(&resolved) {
-                    resolved_ids.push(resolved);
-                }
+            Resolution::Team(resolved) if !resolved_ids.contains(&resolved) => {
+                resolved_ids.push(resolved);
             }
+            _ => {}
         }
     }
     if resolved_ids.len() > 1 {
@@ -110,6 +102,18 @@ fn resolve_identity_team(
         return TeamResolution::unresolved(0.0);
     }
     TeamResolution::outside(100.0)
+}
+
+/// Whether a source may mean the save club `club` by one of these names, which
+/// it may know by FotMob id too.
+pub(super) fn may_mean(
+    identity: &dyn ClubIdentity,
+    names: [&str; 2],
+    fotmob_id: Option<i64>,
+    club: u32,
+) -> bool {
+    let mut names = names.into_iter().filter(|name| !name.is_empty());
+    names.any(|name| identity.may_be(name, fotmob_id, club))
 }
 
 /// Resolve a transfer club to a save club, [`Side::Outside`], or
@@ -199,6 +203,20 @@ pub fn match_transfer_team(
     TeamResolution::outside(confidence)
 }
 
+/// Whether the transfer leads from the save club `club` only to its own second
+/// or youth team.
+pub(super) fn stays_at_club(
+    matcher: &dyn TeamMatcher,
+    identity: Option<&dyn ClubIdentity>,
+    transfer: &Transfer,
+    club: u32,
+) -> bool {
+    let is_common = |word: &str| identity.is_some_and(|clubs| clubs.is_common_word(word));
+    [&transfer.from_club, matcher.team_name(club)]
+        .into_iter()
+        .any(|own| is_team_of(&transfer.to_club, own, is_common))
+}
+
 /// Map one live FotMob club to a save club, or `None` when not provably one.
 pub fn resolve_snapshot_club(
     matcher: &dyn TeamMatcher,
@@ -207,14 +225,10 @@ pub fn resolve_snapshot_club(
     club_name: &str,
 ) -> Option<u32> {
     if let Some(identity) = identity {
-        if let Some(team_id) = identity.pes_for_fotmob(fotmob_team_id) {
-            return Some(team_id);
-        }
-        let Resolution::Team(resolved) = identity.resolve_name(club_name) else {
-            return None;
+        return match identity.resolve_club(club_name, Some(fotmob_team_id)) {
+            Resolution::Team(team_id) => Some(team_id),
+            _ => None,
         };
-        let bound = identity.fotmob_for_pes(resolved);
-        return (bound.is_none() || bound == Some(fotmob_team_id)).then_some(resolved);
     }
     let hit = matcher.match_team(club_name, Some(STRONG_TEAM_NAME_SCORE));
     if hit.confidence >= STRONG_TEAM_NAME_SCORE {
@@ -246,7 +260,7 @@ impl SaveClubs<'_> {
             if NON_CLUB_LABELS.contains(&casefold(clean).as_str()) {
                 continue;
             }
-            match self.identity.resolve_name(clean) {
+            match self.identity.resolve_club(clean, fotmob_id) {
                 Resolution::Unresolved => unsure = true,
                 Resolution::Team(resolved) if self.club_ids.contains(&resolved) => {
                     return Side::Team(resolved);

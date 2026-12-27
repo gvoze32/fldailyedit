@@ -1,24 +1,33 @@
-//! Locating the game's database archives below an installation root.
+//! Locating the game's database archives below an installation folder.
+//!
+//! Football Life keeps its databases in the `download` folder. PES 2021 has
+//! them in `Data`, and each of its data packs brings newer ones to `download`.
 
+use std::cmp::Reverse;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
-/// Archives that carry the databases, in overlay precedence order. FL's
-/// `data_extra.cpk` overrides `data_s2526.cpk` in-game: its Player.bin is a
-/// superset (players referenced by FL26 national-squad saves exist only there)
-/// and carries the in-game abilities.
-const DATABASE_ARCHIVE_NAMES: [&str; 2] = ["data_extra.cpk", "data_s2526.cpk"];
-/// Further archives, matched as `*liveupd*.cpk`, `*datapack*.cpk`, `*.cpk`.
-const ARCHIVE_STEM_FILTERS: [Option<&str>; 3] = [Some("liveupd"), Some("datapack"), None];
+/// Football Life's archives that carry the databases, in overlay precedence
+/// order. `data_extra.cpk` overrides `data_s2526.cpk` in-game: its Player.bin
+/// is a superset (players referenced by FL26 national-squad saves exist only
+/// there) and carries the in-game abilities.
+const FOOTBALL_LIFE_ARCHIVES: [&str; 2] = ["data_extra.cpk", "data_s2526.cpk"];
+/// How the archives of PES 2021's `Data` folder that may hold the databases
+/// begin, the one that overrides the others first.
+const PES_2021_ARCHIVES: [&str; 3] = ["dt36", "dt10", "dt00"];
+
+const DOWNLOAD: &str = "download";
+const DATA: &str = "Data";
 
 const GAME_ROOT_VARIABLES: [&str; 3] = ["FL_GAME_ROOT", "FOOTBALL_LIFE_ROOT", "PES_GAME_ROOT"];
 const GAME_ROOT_PARENT_VARIABLES: [&str; 3] = ["PROGRAMFILES(X86)", "PROGRAMFILES", "LOCALAPPDATA"];
-const GAME_ROOT_NAMES: [&str; 5] = [
-    "SP Football Life 2027",
-    "Football Life 2027",
-    "SP Football Life 2026",
-    "Football Life 2026",
-    "PES 2021",
+const GAME_ROOT_NAMES: [&[&str]; 6] = [
+    &["SP Football Life 2027"],
+    &["Football Life 2027"],
+    &["SP Football Life 2026"],
+    &["Football Life 2026"],
+    &["PES 2021"],
+    &["Steam", "steamapps", "common", "eFootball PES 2021"],
 ];
 
 fn dedup_key(path: &Path) -> String {
@@ -43,79 +52,101 @@ fn is_file(path: &Path) -> bool {
     path.is_file()
 }
 
-/// `name` matches the glob `*{stem}*.cpk` (or `*.cpk` for `None`); file names
-/// compare case-insensitively on Windows only, like `pathlib.glob`.
-fn matches_pattern(name: &str, stem: Option<&str>) -> bool {
-    let fold = |text: &str| {
-        if cfg!(windows) {
-            text.to_ascii_lowercase()
-        } else {
-            text.to_owned()
-        }
-    };
-    let name = fold(name);
-    let Some(base) = name.strip_suffix(".cpk") else {
-        return false;
-    };
-    stem.is_none_or(|stem| base.contains(stem))
-}
-
-/// The `download` folder the archives of `game_root` are looked up in: the
-/// root itself when it is named `download` or has no `download` child.
-pub fn download_folder(game_root: &Path) -> PathBuf {
-    let root = expand_user(game_root);
-    let is_download = root
+fn has_name(folder: &Path, name: &str) -> bool {
+    folder
         .file_name()
-        .is_some_and(|name| name.to_string_lossy().to_lowercase() == "download");
-    let download = if is_download {
-        root.clone()
-    } else {
-        root.join("download")
-    };
-    if !download.is_dir() && root.is_dir() {
-        root
-    } else {
-        download
-    }
+        .is_some_and(|own| own.eq_ignore_ascii_case(name))
 }
 
-/// Database archives below one game root in precedence order: the named
-/// archives first, then liveupd, datapack and any other `.cpk` files, each
-/// group sorted by case-folded path. Missing roots yield an empty list.
-pub fn find_game_cpks(game_root: &Path) -> Vec<PathBuf> {
-    let download = download_folder(game_root);
+/// Whether the file name is that of an archive the game itself numbers:
+/// `dt80_700E_x64.cpk`.
+fn is_numbered(name: &str) -> bool {
+    let name = name.to_ascii_lowercase();
+    name.strip_prefix("dt")
+        .is_some_and(|rest| rest.starts_with(|c: char| c.is_ascii_digit()))
+}
 
-    let mut candidates: Vec<PathBuf> = Vec::new();
-    let mut seen = std::collections::HashSet::new();
-    let mut add = |candidate: PathBuf| {
-        if is_file(&candidate) && seen.insert(dedup_key(&candidate)) {
-            candidates.push(candidate);
-        }
+/// The archives of `folder`, by their case-folded names.
+fn archives_in(folder: &Path) -> Vec<PathBuf> {
+    let is_archive = |path: &PathBuf| {
+        let extension = path.extension();
+        extension.is_some_and(|extension| extension.eq_ignore_ascii_case("cpk")) && is_file(path)
     };
+    let mut archives: Vec<PathBuf> = std::fs::read_dir(folder)
+        .into_iter()
+        .flatten()
+        .filter_map(|entry| Some(entry.ok()?.path()))
+        .filter(is_archive)
+        .collect();
+    archives.sort_by_cached_key(|path| (dedup_key(path), path.to_string_lossy().into_owned()));
+    archives
+}
 
-    for name in DATABASE_ARCHIVE_NAMES {
-        add(download.join(name));
+fn name_of(archive: &Path) -> String {
+    let name = archive.file_name().unwrap_or_default();
+    name.to_string_lossy().into_owned()
+}
+
+/// The archives of PES 2021's `Data` folder that may hold the databases, the
+/// one that overrides the others first.
+fn pes_2021_archives(installation: &Path) -> Vec<PathBuf> {
+    let archives = archives_in(&installation.join(DATA));
+    let begins_with = |archive: &&PathBuf, start: &str| {
+        let name = name_of(archive).to_ascii_lowercase();
+        name.starts_with(start)
+    };
+    PES_2021_ARCHIVES
+        .iter()
+        .flat_map(|start| archives.iter().filter(|path| begins_with(path, start)))
+        .cloned()
+        .collect()
+}
+
+/// Whether a game is installed in `folder`: it has archives where a game has
+/// them.
+pub fn is_installation(folder: &Path) -> bool {
+    !archives_in(&folder.join(DOWNLOAD)).is_empty() || !pes_2021_archives(folder).is_empty()
+}
+
+/// The folder the game is installed in, given that one, its `download` or its
+/// `Data` folder. A folder that only holds copies of the archives is taken as
+/// it is.
+pub fn installation(game_root: &Path) -> PathBuf {
+    let root = expand_user(game_root);
+    let parent = root
+        .parent()
+        .filter(|_| has_name(&root, DOWNLOAD) || has_name(&root, DATA))
+        .filter(|parent| is_installation(parent));
+    parent.map_or_else(|| root.clone(), Path::to_path_buf)
+}
+
+/// Database archives of one game in precedence order: Football Life's own, any
+/// others in its `download` folder, and PES 2021's data packs, the newest
+/// first. For PES 2021 those of its `Data` folder follow; what Football Life
+/// has there is out of date. Missing roots yield an empty list.
+pub fn find_game_cpks(game_root: &Path) -> Vec<PathBuf> {
+    let installation = installation(game_root);
+    let download = installation.join(DOWNLOAD);
+    let mut archives = archives_in(if download.is_dir() {
+        &download
+    } else {
+        &installation
+    });
+    let others = FOOTBALL_LIFE_ARCHIVES.len();
+    let rank = |archive: &PathBuf| {
+        let name = name_of(archive);
+        let mut own = FOOTBALL_LIFE_ARCHIVES.iter();
+        own.position(|own| own.eq_ignore_ascii_case(&name))
+            .unwrap_or(others + usize::from(is_numbered(&name)))
+    };
+    archives.sort_by_cached_key(rank);
+    let packs = archives.partition_point(|path| rank(path) <= others);
+    archives[packs..].sort_by_cached_key(|path| Reverse(dedup_key(path)));
+    let is_football_life = archives.first().is_some_and(|path| rank(path) < others);
+    if !is_football_life {
+        archives.extend(pes_2021_archives(&installation));
     }
-    let names: Vec<OsString> = std::fs::read_dir(&download)
-        .map(|entries| {
-            entries
-                .filter_map(|entry| entry.ok().map(|entry| entry.file_name()))
-                .collect()
-        })
-        .unwrap_or_default();
-    for stem in ARCHIVE_STEM_FILTERS {
-        let mut discovered: Vec<PathBuf> = names
-            .iter()
-            .filter(|name| matches_pattern(&name.to_string_lossy(), stem))
-            .map(|name| download.join(name))
-            .collect();
-        discovered
-            .sort_by_cached_key(|path| (dedup_key(path), path.to_string_lossy().into_owned()));
-        for candidate in discovered {
-            add(candidate);
-        }
-    }
-    candidates
+    archives
 }
 
 /// Candidate roots in lookup order: the given root, the game-root
@@ -137,7 +168,10 @@ fn candidate_game_roots(
             continue;
         };
         let parent = PathBuf::from(parent);
-        roots.extend(GAME_ROOT_NAMES.iter().map(|name| parent.join(name)));
+        roots.extend(GAME_ROOT_NAMES.iter().map(|folders| {
+            let folders = folders.iter();
+            folders.fold(parent.clone(), |path, folder| path.join(folder))
+        }));
     }
     roots
 }
@@ -183,45 +217,101 @@ mod tests {
             .collect()
     }
 
-    #[test]
-    fn data_extra_precedes_data_s2526_then_patterns() {
+    /// Creates the files below a new folder.
+    fn game(files: &[&str]) -> tempfile::TempDir {
         let root = tempfile::tempdir().unwrap();
-        let download = root.path().join("download");
-        for name in [
-            "z_other.cpk",
-            "data_s2526.cpk",
-            "a_datapack2.cpk",
-            "patch_liveupd.cpk",
-            "data_extra.cpk",
-            "A_datapack1.cpk",
-            "notes.txt",
-        ] {
-            touch(&download.join(name));
+        for file in files {
+            touch(&root.path().join(file));
         }
-        fs::create_dir(download.join("sub.cpk")).unwrap();
+        root
+    }
+
+    #[test]
+    fn data_extra_precedes_data_s2526_then_the_others() {
+        let root = game(&[
+            "download/z_other.cpk",
+            "download/data_s2526.cpk",
+            "download/a_patch2.cpk",
+            "download/dt80_x64.cpk",
+            "download/data_extra.cpk",
+            "download/A_patch1.CPK",
+            "download/notes.txt",
+            // Football Life still has the original game's files.
+            "Data/dt10_x64.cpk",
+        ]);
+        fs::create_dir(root.path().join("download/sub.cpk")).unwrap();
         assert_eq!(
             names(&find_game_cpks(root.path())),
             [
                 "data_extra.cpk",
                 "data_s2526.cpk",
-                "patch_liveupd.cpk",
-                "A_datapack1.cpk",
-                "a_datapack2.cpk",
-                "z_other.cpk"
+                "A_patch1.CPK",
+                "a_patch2.cpk",
+                "z_other.cpk",
+                "dt80_x64.cpk",
             ]
         );
     }
 
     #[test]
-    fn accepts_download_dir_or_flat_dir() {
-        let root = tempfile::tempdir().unwrap();
-        touch(&root.path().join("download").join("data_extra.cpk"));
-        assert_eq!(find_game_cpks(&root.path().join("download")).len(), 1);
+    fn pes_2021_has_its_databases_in_data_and_in_data_packs() {
+        let root = game(&[
+            "Data/dt00_x64.cpk",
+            "Data/dt10_x64.cpk",
+            "Data/dt20_x64.cpk",
+            "Data/dt36_g4.cpk",
+            "download/dt80_100E_x64.cpk",
+            "download/dt80_700E_x64.cpk",
+            "download/dt80_200E_x64.cpk",
+            "download/DpFileList.bin",
+            "Settings.exe",
+        ]);
+        let expected = [
+            "dt80_700E_x64.cpk",
+            "dt80_200E_x64.cpk",
+            "dt80_100E_x64.cpk",
+            "dt36_g4.cpk",
+            "dt10_x64.cpk",
+            "dt00_x64.cpk",
+        ];
+        for chosen in ["", "Data", "download"] {
+            let chosen = root.path().join(chosen);
+            assert_eq!(names(&find_game_cpks(&chosen)), expected, "{chosen:?}");
+            assert_eq!(installation(&chosen), root.path(), "{chosen:?}");
+        }
+        assert!(is_installation(root.path()));
 
-        let flat = tempfile::tempdir().unwrap();
-        touch(&flat.path().join("data_s2526.cpk"));
+        // Without any data pack.
+        fs::remove_dir_all(root.path().join("download")).unwrap();
+        for chosen in ["", "Data"] {
+            let chosen = root.path().join(chosen);
+            assert_eq!(names(&find_game_cpks(&chosen)), expected[3..], "{chosen:?}");
+        }
+        assert!(is_installation(root.path()));
+        fs::create_dir(root.path().join("download")).unwrap();
+        assert_eq!(names(&find_game_cpks(root.path())), expected[3..]);
+    }
+
+    #[test]
+    fn accepts_download_dir_or_flat_dir() {
+        let root = game(&["download/data_extra.cpk"]);
+        let download = root.path().join("download");
+        assert_eq!(find_game_cpks(&download).len(), 1);
+        assert_eq!(installation(&download), root.path());
+
+        let flat = game(&["data_s2526.cpk"]);
         assert_eq!(names(&find_game_cpks(flat.path())), ["data_s2526.cpk"]);
+        assert_eq!(installation(flat.path()), flat.path());
+        assert!(!is_installation(flat.path()));
         assert!(find_game_cpks(&flat.path().join("missing")).is_empty());
+
+        // A folder of that name that belongs to no game.
+        let other = game(&["Data/notes.txt", "Data/some.cpk"]);
+        assert_eq!(
+            names(&find_game_cpks(&other.path().join("Data"))),
+            ["some.cpk"]
+        );
+        assert!(!is_installation(other.path()));
     }
 
     #[test]
@@ -236,6 +326,13 @@ mod tests {
         assert_eq!(names(&found), ["data_extra.cpk"]);
         assert!(found[0].starts_with(env_root.path()));
         assert!(discover_game_cpks_with(Some(empty.path()), &|_| None).is_empty());
+
+        let programs = game(&["Steam/steamapps/common/eFootball PES 2021/Data/dt10_x64.cpk"]);
+        let programs = programs.path().as_os_str().to_owned();
+        let found = discover_game_cpks_with(None, &move |name| {
+            (name == "PROGRAMFILES(X86)").then(|| programs.clone())
+        });
+        assert_eq!(names(&found), ["dt10_x64.cpk"]);
     }
 
     #[test]

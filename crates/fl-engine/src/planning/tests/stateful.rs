@@ -108,6 +108,7 @@ fn only_self_resolving_reasons_are_retryable() {
         "snapshot_incomplete",
         "snapshot_coverage_low",
         "destination_roster_full",
+        "clubs_unread",
     ] {
         assert!(is_retryable_reason(reason), "{reason}");
     }

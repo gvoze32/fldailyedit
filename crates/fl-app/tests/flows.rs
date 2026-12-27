@@ -5,12 +5,15 @@ mod common;
 use std::time::Duration;
 
 use common::*;
+use eframe::egui::{self, Key};
+use egui_kittest::Harness;
+use egui_kittest::kittest::Queryable;
 use fl_app::gui::result::Kind;
 use fl_app::gui::setup::{GameStatus, SaveStatus};
-use fl_app::gui::{Action, Screen};
+use fl_app::gui::{Action, App, Screen};
 use fl_app::scripted::{Gate, ScriptedEngine, Step};
 use fl_engine::api::{ChangeCounts, ErrorCode, Outcome, Stage, UpdateError, UpdateResult};
-use fl_engine::locations::SaveKind;
+use fl_engine::locations::{SaveCandidate, SaveFamily, SaveKind};
 
 fn updated() -> UpdateResult {
     UpdateResult {
@@ -337,4 +340,202 @@ fn remembered_choices_survive_a_restart() {
         detect: std::sync::Arc::new(|| (Vec::new(), None)),
     });
     assert_eq!(again.setup().save_path.as_deref(), Some(save.as_path()));
+}
+
+/// Type `text` into the save (0) or game folder (1) field.
+fn type_path(harness: &mut Harness<'_, App>, field: usize, text: &str) {
+    let fields: Vec<_> = harness
+        .get_all_by_role(egui::accesskit::Role::TextInput)
+        .collect();
+    fields[field].focus();
+    fields[field].type_text(text);
+    harness.run_steps(3);
+}
+
+#[test]
+fn typed_paths_are_used_once_the_field_is_left() {
+    let fx = fixture(ScriptedEngine::new(Vec::new(), Ok(UpdateResult::default())));
+    let save = fx.state_dir.path().join("EDIT00000000");
+    let game = fake_game_folder();
+    let mut harness = Harness::builder().build_ui_state(|ui, app: &mut App| app.show(ui), fx.app);
+
+    type_path(&mut harness, 0, &format!("\"{}\"", save.display()));
+    assert!(
+        harness.state().setup().request(false).is_none(),
+        "a half-typed path must not start anything"
+    );
+    harness.key_press(Key::Tab);
+    harness.run_steps(3);
+    assert_eq!(
+        harness.state().setup().save_path.as_deref(),
+        Some(save.as_path())
+    );
+
+    type_path(&mut harness, 1, &game.display().to_string());
+    harness.key_press(Key::Enter);
+    harness.run_steps(3);
+    assert_eq!(
+        harness.state().setup().game_path.as_deref(),
+        Some(game.as_path())
+    );
+    wait_until(harness.state_mut(), "both checks", |app| {
+        matches!(app.setup().save, SaveStatus::Missing(_))
+            && matches!(app.setup().game, GameStatus::Usable { .. })
+    });
+}
+
+/// The app after a restart, with a remembered save and game folder.
+fn restarted(
+    state_dir: &std::path::Path,
+    save: &std::path::Path,
+    game: &std::path::Path,
+    detect: fl_app::gui::Detect,
+) -> App {
+    let settings = fl_app::settings::Settings {
+        save_path: Some(save.to_owned()),
+        game_root: Some(game.to_owned()),
+        ..fl_app::settings::Settings::default()
+    };
+    settings.save(state_dir).unwrap();
+    App::new(fl_app::gui::Services {
+        engine: std::sync::Arc::new(ScriptedEngine::new(Vec::new(), Ok(UpdateResult::default()))),
+        env: fl_engine::api::Environment {
+            state_dir: state_dir.to_owned(),
+        },
+        platform: std::sync::Arc::new(FakePlatform::default()),
+        update_backend: std::sync::Arc::new(NoUpdates),
+        silent_update_check: false,
+        detect,
+    })
+}
+
+#[test]
+fn remembered_places_that_are_gone_give_way_to_the_ones_found() {
+    let dir = tempfile::tempdir().unwrap();
+    let found_save = dir.path().join("EDIT00000000");
+    std::fs::write(&found_save, b"x").unwrap();
+    let gone = dir.path().join("gone");
+    for detection_is_slow in [true, false] {
+        let candidate = SaveCandidate {
+            edit_file: found_save.clone(),
+            family: SaveFamily::FootballLife26,
+        };
+        let detect = std::sync::Arc::new(move || {
+            if detection_is_slow {
+                std::thread::sleep(Duration::from_millis(300));
+            }
+            (vec![candidate.clone()], Some(fake_game_folder()))
+        });
+        let mut app = restarted(dir.path(), &gone, &gone, detect);
+        wait_until(&mut app, "the places that were found", |app| {
+            app.setup().save_path.as_deref() == Some(found_save.as_path())
+                && app.setup().game_path == Some(fake_game_folder())
+        });
+
+        // A choice of the user stays, however wrong it is.
+        app.dispatch(Action::SaveChosen(gone.clone()));
+        wait_until(&mut app, "the check of the choice", |app| {
+            matches!(app.setup().save, SaveStatus::Missing(_))
+        });
+        app.poll();
+        assert_eq!(app.setup().save_path.as_deref(), Some(gone.as_path()));
+    }
+}
+
+/// Detection that finds these saves, and the stand-in game folder.
+fn finds(saves: &[&std::path::Path]) -> fl_app::gui::Detect {
+    let saves: Vec<SaveCandidate> = saves
+        .iter()
+        .map(|path| SaveCandidate {
+            edit_file: path.to_path_buf(),
+            family: SaveFamily::FootballLife26,
+        })
+        .collect();
+    std::sync::Arc::new(move || (saves.clone(), Some(fake_game_folder())))
+}
+
+#[test]
+fn a_remembered_save_that_cannot_be_used_is_not_swapped_for_another() {
+    let dir = tempfile::tempdir().unwrap();
+    let (first, mine) = (dir.path().join("first"), dir.path().join("mine"));
+    std::fs::write(&first, b"x").unwrap();
+    std::fs::write(&mine, b"damaged").unwrap();
+    let detect = finds(&[&first, &mine]);
+    let mut app = restarted(dir.path(), &mine, &fake_game_folder(), detect);
+    wait_until(&mut app, "detection and the check", |app| {
+        !app.setup().detected.is_empty() && matches!(app.setup().save, SaveStatus::Invalid(_))
+    });
+    app.poll();
+    assert_eq!(app.setup().save_path.as_deref(), Some(mine.as_path()));
+}
+
+#[test]
+fn a_wrong_game_folder_does_not_change_the_save() {
+    let Some(save) = reference_save() else {
+        return;
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let saves = dir.path().join("saves");
+    std::fs::create_dir(&saves).unwrap();
+    let (first, mine) = (saves.join("first"), saves.join("mine"));
+    std::fs::copy(&save, &first).unwrap();
+    std::fs::copy(&save, &mine).unwrap();
+    let detect = finds(&[&first, &mine]);
+    let mut app = restarted(dir.path(), &mine, &fake_game_folder(), detect);
+    let is_ready = |app: &App| matches!(app.setup().save, SaveStatus::Ready { .. });
+    wait_until(&mut app, "detection and the check", |app| {
+        !app.setup().detected.is_empty() && is_ready(app)
+    });
+
+    // The folder of the saves is not the game's.
+    app.dispatch(Action::GameChosen(saves.clone()));
+    wait_until(&mut app, "the check of the folder", |app| {
+        matches!(app.setup().save, SaveStatus::Invalid(_))
+    });
+    app.poll();
+    assert_eq!(app.setup().save_path.as_deref(), Some(mine.as_path()));
+    app.dispatch(Action::GameChosen(fake_game_folder()));
+    wait_until(&mut app, "the check of the right folder", is_ready);
+    assert_eq!(app.setup().save_path.as_deref(), Some(mine.as_path()));
+
+    // Nor does a save that goes missing later on.
+    std::fs::remove_file(&mine).unwrap();
+    app.dispatch(Action::GameChosen(fake_game_folder()));
+    wait_until(&mut app, "the check of the missing save", |app| {
+        matches!(app.setup().save, SaveStatus::Missing(_))
+    });
+    app.poll();
+    assert_eq!(app.setup().save_path.as_deref(), Some(mine.as_path()));
+}
+
+#[test]
+fn a_click_on_a_save_that_was_found_beats_what_was_typed() {
+    let dir = tempfile::tempdir().unwrap();
+    let (first, second) = (dir.path().join("first"), dir.path().join("second"));
+    std::fs::write(&first, b"x").unwrap();
+    std::fs::write(&second, b"x").unwrap();
+    let app = restarted(
+        dir.path(),
+        &first,
+        &fake_game_folder(),
+        finds(&[&first, &second]),
+    );
+    let mut harness = Harness::builder().build_ui_state(|ui, app: &mut App| app.show(ui), app);
+    wait_until(harness.state_mut(), "detection", |app| {
+        app.setup().detected.len() == 2
+    });
+    harness.run_steps(3);
+    // The one in use, too: the click takes back what was typed.
+    for (label, path) in [
+        ("Football Life 2026 (2)", &second),
+        ("Football Life 2026 (2)", &second),
+        ("Football Life 2026", &first),
+    ] {
+        type_path(&mut harness, 0, "somewhere else ");
+        harness.get_by_label(label).click();
+        harness.run_steps(3);
+        let setup = harness.state().setup();
+        assert_eq!(setup.save_path.as_deref(), Some(path.as_path()));
+        assert_eq!(setup.save_text, path.display().to_string());
+    }
 }

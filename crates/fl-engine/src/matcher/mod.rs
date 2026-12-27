@@ -5,12 +5,18 @@
 //! nationality, age) only confirms or breaks ties between name candidates; it
 //! never replaces name evidence.
 //!
+//! Live squads are identified with more care than a score allows: [`Words`] and
+//! [`KnownNames`] compare names word by word, [`PlayerFacts`] and
+//! [`PersonFacts`] what else is known.
+//!
 //! Results are typed: every [`PlayerMatch`]/[`TeamMatch`] carries a
 //! [`MatchStatus`], and `id` is `Some` exactly when the status is
 //! [`MatchStatus::Matched`]. `confidence` keeps its established score semantics
 //! (the best evidence seen, e.g. 100 for a rejected exact name) so reports are
 //! unchanged, but callers must decide on `id`/`status`, never on `confidence`.
 
+mod facts;
+mod link;
 mod nationality;
 mod player;
 mod position;
@@ -21,7 +27,8 @@ mod tests;
 
 use std::collections::HashMap;
 
-pub use player::PlayerRecord;
+pub use facts::{AgeScale, Comparison, PersonFacts, PlayerFacts};
+pub use link::{KnownNames, Link, NameLink, Words};
 
 /// Default minimum player-name confidence (0-100).
 pub const MATCH_THRESHOLD_PLAYER: f64 = 80.0;
@@ -31,9 +38,21 @@ pub const MATCH_THRESHOLD_TEAM: f64 = 75.0;
 /// Database metadata of one player. Empty / 0 = unknown.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct PlayerAttrs {
+    /// The registered position, which the name cascade checks.
     pub position: String,
     pub nationality: String,
     pub age: u32,
+    /// The position of a player without a registered one, only compared as a
+    /// fact.
+    pub native_position: String,
+    /// The codes a provider may use for the player's country.
+    pub countries: &'static [&'static str],
+    /// Height in centimetres.
+    pub height: u32,
+    /// Another full name of the player.
+    pub other_name: String,
+    /// The name on the shirt.
+    pub shirt_name: String,
 }
 
 /// Why a match succeeded or not.
@@ -159,11 +178,6 @@ impl NameMatcher {
         self.teams.name_of(id)
     }
 
-    /// Every database name that folds exactly to `folded`.
-    pub fn exact_player_candidates(&self, folded: &str) -> &[PlayerRecord] {
-        self.players.exact_candidates(folded)
-    }
-
     /// Whether the provider age is within four years of the database age
     /// (unknown on either side is compatible).
     pub fn is_player_age_compatible(&self, id: u32, age: u32) -> bool {
@@ -188,5 +202,25 @@ impl NameMatcher {
     /// The database position of a player, stripped and upper-cased ("" = unknown).
     pub fn player_position(&self, id: u32) -> &str {
         self.players.position_of(id)
+    }
+
+    /// Everything the game calls a player.
+    pub fn known_names(&self, id: u32) -> Option<&KnownNames> {
+        self.players.known_names(id)
+    }
+
+    /// What the game knows of a player besides the names.
+    pub fn player_facts(&self, id: u32) -> PlayerFacts<'_> {
+        self.players.facts(id)
+    }
+
+    /// The players with this folded word in a full name.
+    pub fn players_with_word(&self, word: &str) -> &[u32] {
+        self.players.with_word(word)
+    }
+
+    /// The players with a full name of exactly these words, in any order.
+    pub fn players_with_words(&self, words: &Words) -> &[u32] {
+        self.players.with_words(words)
     }
 }

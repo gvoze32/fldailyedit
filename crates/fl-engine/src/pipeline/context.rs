@@ -14,7 +14,7 @@ use super::verify::baseline_keys;
 use crate::api::{CancelToken, ErrorCode, Stage, UpdateError, UpdateRequest};
 use crate::club_identity::{ClubIdentityIndex, IdentityCache};
 use crate::game_coverage::GameCoverage;
-use crate::match_db::build_match_database;
+use crate::match_db::{build_match_database, save_club_countries};
 use crate::matcher::{MATCH_THRESHOLD_PLAYER, NameMatcher};
 use crate::native::{NativeData, load_native};
 use crate::paths::StatePaths;
@@ -27,6 +27,8 @@ pub(crate) struct Context {
     pub(crate) native: NativeData,
     pub(crate) matcher: NameMatcher,
     pub(crate) identity: ClubIdentityIndex,
+    /// FotMob's codes for each club's country, as the game has it.
+    pub(crate) countries: HashMap<u32, &'static [&'static str]>,
     /// Roster player ids per team as saved (before any change).
     pub(crate) rosters: RosterMap,
     pub(crate) club_ids: HashSet<u32>,
@@ -35,6 +37,19 @@ pub(crate) struct Context {
     pub(crate) baseline_errors: HashSet<String>,
     pub(crate) threshold: f64,
     pub(crate) warnings: Vec<String>,
+}
+
+impl Context {
+    /// The clubs that have each player.
+    pub(crate) fn clubs_of_players(&self) -> HashMap<u32, Vec<u32>> {
+        let mut clubs: HashMap<u32, Vec<u32>> = HashMap::new();
+        for &club in &self.club_ids {
+            for &player in self.rosters.get(&club).into_iter().flatten() {
+                clubs.entry(player).or_default().push(club);
+            }
+        }
+        clubs
+    }
 }
 
 fn matching_failed(message: String) -> UpdateError {
@@ -61,15 +76,15 @@ fn native_missing(problem: String, game_root: Option<&Path>, warnings: &[String]
         ErrorCode::NativeDatabaseMissing,
         Stage::Validating,
         format!(
-            "{problem}{details} Choose the game folder that contains the download folder \
-             (the one with data_extra.cpk).{root_hint}"
+            "{problem}{details} Choose the folder the game is installed in, the one that \
+             contains the download folder.{root_hint}"
         ),
     )
 }
 
 /// The failure when no game archive holds a `Player.bin` that knows the save's
 /// players; the text names the folder, each archive and what to install.
-fn coverage_failure(coverage: &GameCoverage, warnings: &[String]) -> UpdateError {
+fn coverage_failure(coverage: &GameCoverage, pes_2021: bool, warnings: &[String]) -> UpdateError {
     let details = if warnings.is_empty() {
         String::new()
     } else {
@@ -78,7 +93,7 @@ fn coverage_failure(coverage: &GameCoverage, warnings: &[String]) -> UpdateError
     fail(
         ErrorCode::NativeDatabaseMissing,
         Stage::Validating,
-        format!("{}{details}", coverage.problem()),
+        format!("{}{details}", coverage.problem(pes_2021)),
     )
 }
 
@@ -126,7 +141,8 @@ pub(crate) fn load(
     );
     let mut warnings = native.warnings.clone();
     if let Some(coverage) = native.coverage.as_ref().filter(|c| !c.is_complete()) {
-        return Err(coverage_failure(coverage, &native.warnings));
+        let pes_2021 = prepared.edit.is_pes21();
+        return Err(coverage_failure(coverage, pes_2021, &native.warnings));
     }
     let Some(player_bin) = &native.player_bin else {
         return Err(native_missing(
@@ -191,6 +207,7 @@ pub(crate) fn load(
     let catalog = team_catalog::load(paths, request.dry_run, services, reporter, cancel)?;
     warnings.extend(catalog.warnings);
     let mut matcher = database.matcher;
+    let countries = save_club_countries(&database.club_names, teams);
     let identity = ClubIdentityIndex::build(
         &database.club_names,
         &catalog.teams,
@@ -215,6 +232,7 @@ pub(crate) fn load(
         native,
         matcher,
         identity,
+        countries,
         rosters: database.rosters,
         club_ids,
         player_names: database.player_names,

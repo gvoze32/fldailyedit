@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use eframe::egui::{self, RichText, TextEdit, Ui, vec2};
 use fl_engine::api::{UpdateParts, UpdateRequest, Window};
 use fl_engine::game_coverage::{self, GameCoverage};
-use fl_engine::locations::{self, SaveCandidate, SaveInfo};
+use fl_engine::locations::{self, SaveCandidate, SaveFileError, SaveInfo, SaveKind};
 
 use super::Action;
 use super::theme::{self, Tone};
@@ -16,7 +16,12 @@ use super::theme::{self, Tone};
 pub enum SaveStatus {
     Empty,
     Checking,
-    Ready { resolved: PathBuf, info: SaveInfo },
+    Ready {
+        resolved: PathBuf,
+        info: SaveInfo,
+    },
+    /// Nothing is at that place any more.
+    Missing(String),
     Invalid(String),
 }
 
@@ -40,6 +45,8 @@ pub enum GameStatus {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Blocker {
     ChooseSave,
+    /// A path field shows something else than the path in use.
+    PathNotEntered,
     Checking,
     SaveInvalid(String),
     ChooseGameFolder,
@@ -52,6 +59,7 @@ impl Blocker {
     pub fn text(&self) -> String {
         match self {
             Self::ChooseSave => "Choose your save file to continue.".into(),
+            Self::PathNotEntered => "Press Enter to use the path you typed.".into(),
             Self::Checking => "Checking your choices…".into(),
             Self::SaveInvalid(reason) => reason.clone(),
             Self::ChooseGameFolder => {
@@ -59,8 +67,7 @@ impl Blocker {
                     .into()
             }
             Self::GameFolderInvalid => {
-                "The game folder has no data_extra.cpk or data_s2526.cpk in its download folder."
-                    .into()
+                "The game folder has no game files (.cpk) in its download or Data folder.".into()
             }
             Self::GameFilesMismatch => {
                 "The game files do not match this save. See the game folder above.".into()
@@ -92,14 +99,9 @@ pub struct SetupState {
 
 impl SetupState {
     pub fn new(save: Option<PathBuf>, game: Option<PathBuf>) -> Self {
-        let text = |path: &Option<PathBuf>| {
-            path.as_deref()
-                .map(|path| path.display().to_string())
-                .unwrap_or_default()
-        };
         Self {
-            save_text: text(&save),
-            game_text: text(&game),
+            save_text: shown(save.as_deref()),
+            game_text: shown(game.as_deref()),
             save_path: save,
             game_path: game,
             detected: Vec::new(),
@@ -113,27 +115,28 @@ impl SetupState {
     }
 
     pub fn set_save(&mut self, path: Option<PathBuf>) {
-        self.save_text = path
-            .as_deref()
-            .map(|p| p.display().to_string())
-            .unwrap_or_default();
+        self.save_text = shown(path.as_deref());
         self.save_path = path;
     }
 
     pub fn set_game(&mut self, path: Option<PathBuf>) {
-        self.game_text = path
-            .as_deref()
-            .map(|p| p.display().to_string())
-            .unwrap_or_default();
+        self.game_text = shown(path.as_deref());
         self.game_path = path;
     }
 
     pub fn blockers(&self) -> Vec<Blocker> {
         let mut blockers = Vec::new();
+        if typed_path(&self.save_text, self.save_path.as_deref()).is_some()
+            || typed_path(&self.game_text, self.game_path.as_deref()).is_some()
+        {
+            blockers.push(Blocker::PathNotEntered);
+        }
         match &self.save {
             SaveStatus::Empty => blockers.push(Blocker::ChooseSave),
             SaveStatus::Checking => blockers.push(Blocker::Checking),
-            SaveStatus::Invalid(reason) => blockers.push(Blocker::SaveInvalid(reason.clone())),
+            SaveStatus::Missing(reason) | SaveStatus::Invalid(reason) => {
+                blockers.push(Blocker::SaveInvalid(reason.clone()))
+            }
             SaveStatus::Ready { .. } => {}
         }
         match &self.game {
@@ -210,6 +213,7 @@ pub fn probe(save: Option<&Path>, game: Option<&Path>) -> (SaveStatus, GameStatu
     let save_status = match save {
         None => SaveStatus::Empty,
         Some(path) => match locations::resolve_save_file(path, game) {
+            Err(error @ SaveFileError::Missing(_)) => SaveStatus::Missing(error.to_string()),
             Err(error) => SaveStatus::Invalid(error.to_string()),
             Ok(resolved) => match locations::inspect_save(&resolved) {
                 Err(error) => SaveStatus::Invalid(error.to_string()),
@@ -303,11 +307,59 @@ pub fn ui(ui: &mut Ui, state: &mut SetupState, actions: &mut Vec<Action>) {
     }
 }
 
+fn shown(path: Option<&Path>) -> String {
+    path.map(|path| path.display().to_string())
+        .unwrap_or_default()
+}
+
+/// What `text` says, if that is not the path in use. Explorer copies paths
+/// with quotes around them.
+fn typed_path<'a>(text: &'a str, used: Option<&Path>) -> Option<&'a str> {
+    let used = shown(used);
+    let typed = text.trim().trim_matches('"');
+    (text != used && typed != used).then_some(typed)
+}
+
+enum PathInput {
+    Entered(PathBuf),
+    Cleared,
+    Browse,
+}
+
+/// A path to type, paste or browse for. What was typed counts once the field
+/// is left: with Enter, Tab or a click elsewhere.
+fn path_field(
+    ui: &mut Ui,
+    text: &mut String,
+    used: Option<&Path>,
+    hint: &str,
+) -> Option<PathInput> {
+    ui.horizontal(|ui| {
+        let width = (ui.available_width() - 110.0).max(120.0);
+        let edit = ui.add(
+            TextEdit::singleline(text)
+                .desired_width(width)
+                .hint_text(hint)
+                .margin(vec2(8.0, 6.0)),
+        );
+        let browse = theme::secondary_button("Browse…").min_size(vec2(96.0, 30.0));
+        if ui.add(browse).clicked() {
+            return Some(PathInput::Browse);
+        }
+        match typed_path(text, used).filter(|_| edit.lost_focus())? {
+            "" => Some(PathInput::Cleared),
+            path => Some(PathInput::Entered(PathBuf::from(path))),
+        }
+    })
+    .inner
+}
+
 fn save_card(ui: &mut Ui, state: &mut SetupState, actions: &mut Vec<Action>) {
     theme::card(ui, |ui| {
         theme::step_title(ui, 1, "Your save", None);
         ui.add_space(4.0);
 
+        let mut picked = None;
         if !state.detected.is_empty() {
             let selected = state.save_path.clone();
             let detected = state.detected.clone();
@@ -319,37 +371,23 @@ fn save_card(ui: &mut Ui, state: &mut SetupState, actions: &mut Vec<Action>) {
                     let radio = ui
                         .radio(is_selected, label)
                         .on_hover_text(candidate.edit_file.display().to_string());
-                    if radio.clicked() && !is_selected {
-                        actions.push(Action::SaveChosen(candidate.edit_file.clone()));
+                    if radio.clicked() {
+                        picked = Some(candidate.edit_file.clone());
                     }
                 }
             });
             ui.add_space(2.0);
         }
 
-        ui.horizontal(|ui| {
-            let width = (ui.available_width() - 110.0).max(120.0);
-            let edit = ui.add(
-                TextEdit::singleline(&mut state.save_text)
-                    .desired_width(width)
-                    .hint_text("Path to EDIT00000000")
-                    .margin(vec2(8.0, 6.0)),
-            );
-            if edit.lost_focus() && edit.changed() {
-                let text = state.save_text.trim().trim_matches('"');
-                actions.push(if text.is_empty() {
-                    Action::SaveCleared
-                } else {
-                    Action::SaveChosen(PathBuf::from(text))
-                });
-            }
-            if ui
-                .add(theme::secondary_button("Browse…").min_size(vec2(96.0, 30.0)))
-                .clicked()
-            {
-                actions.push(Action::BrowseSave);
-            }
-        });
+        let used = state.save_path.as_deref();
+        let typed = path_field(ui, &mut state.save_text, used, "Path to EDIT00000000");
+        // A click on one of the saves also leaves the field, whatever it says.
+        match picked.map(PathInput::Entered).or(typed) {
+            Some(PathInput::Entered(path)) => actions.push(Action::SaveChosen(path)),
+            Some(PathInput::Cleared) => actions.push(Action::SaveCleared),
+            Some(PathInput::Browse) => actions.push(Action::BrowseSave),
+            None => {}
+        }
         ui.add_space(2.0);
         save_status(ui, state);
     });
@@ -402,7 +440,9 @@ fn save_status(ui: &mut Ui, state: &SetupState) {
             }
         }
         SaveStatus::Checking => theme::spinner_chip(ui, "Reading the save…"),
-        SaveStatus::Invalid(reason) => theme::chip(ui, Tone::Error, reason.clone()),
+        SaveStatus::Missing(reason) | SaveStatus::Invalid(reason) => {
+            theme::chip(ui, Tone::Error, reason.clone())
+        }
         SaveStatus::Ready { info, .. } => theme::chip(
             ui,
             Tone::Ok,
@@ -496,29 +536,14 @@ fn game_card(ui: &mut Ui, state: &mut SetupState, actions: &mut Vec<Action>) {
             .color(theme::muted(ui)),
         );
         ui.add_space(2.0);
-        ui.horizontal(|ui| {
-            let width = (ui.available_width() - 110.0).max(120.0);
-            let edit = ui.add(
-                TextEdit::singleline(&mut state.game_text)
-                    .desired_width(width)
-                    .hint_text("e.g. D:\\Games\\Football Life 2027")
-                    .margin(vec2(8.0, 6.0)),
-            );
-            if edit.lost_focus() && edit.changed() {
-                let text = state.game_text.trim().trim_matches('"');
-                actions.push(if text.is_empty() {
-                    Action::GameCleared
-                } else {
-                    Action::GameChosen(PathBuf::from(text))
-                });
-            }
-            if ui
-                .add(theme::secondary_button("Browse…").min_size(vec2(96.0, 30.0)))
-                .clicked()
-            {
-                actions.push(Action::BrowseGame);
-            }
-        });
+        let used = state.game_path.as_deref();
+        let hint = "e.g. D:\\Games\\Football Life 2027";
+        match path_field(ui, &mut state.game_text, used, hint) {
+            Some(PathInput::Entered(path)) => actions.push(Action::GameChosen(path)),
+            Some(PathInput::Cleared) => actions.push(Action::GameCleared),
+            Some(PathInput::Browse) => actions.push(Action::BrowseGame),
+            None => {}
+        }
         ui.add_space(2.0);
         match &state.game {
             GameStatus::Empty => {
@@ -528,7 +553,7 @@ fn game_card(ui: &mut Ui, state: &mut SetupState, actions: &mut Vec<Action>) {
             GameStatus::Unusable => theme::chip(
                 ui,
                 Tone::Error,
-                "No data_extra.cpk or data_s2526.cpk found in the download folder here.",
+                "No game files (.cpk) found in the download or Data folder here.",
             ),
             GameStatus::Usable { archives } => {
                 let first = archives
@@ -539,7 +564,11 @@ fn game_card(ui: &mut Ui, state: &mut SetupState, actions: &mut Vec<Action>) {
                 theme::chip(ui, Tone::Ok, format!("Game files found ({first})"));
             }
             GameStatus::Mismatch { coverage } => {
-                theme::chip(ui, Tone::Error, coverage.problem());
+                let pes_2021 = matches!(
+                    &state.save,
+                    SaveStatus::Ready { info, .. } if info.kind == SaveKind::Pes2021
+                );
+                theme::chip(ui, Tone::Error, coverage.problem(pes_2021));
             }
         }
     });
@@ -548,7 +577,6 @@ fn game_card(ui: &mut Ui, state: &mut SetupState, actions: &mut Vec<Action>) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use fl_engine::locations::SaveKind;
 
     fn ready(kind: SaveKind) -> SaveStatus {
         SaveStatus::Ready {
@@ -590,7 +618,7 @@ mod tests {
         }
 
         state.save = ready(SaveKind::FootballLife26);
-        state.game_path = Some("D:/Games/FL".into());
+        state.set_game(Some("D:/Games/FL".into()));
         state.game = GameStatus::Usable {
             archives: vec!["D:/Games/FL/download/data_extra.cpk".into()],
         };
@@ -605,10 +633,25 @@ mod tests {
     }
 
     #[test]
+    fn a_path_is_typed_when_it_says_something_else_than_the_one_in_use() {
+        let used = Some(Path::new("/saves/EDIT00000000"));
+        assert_eq!(typed_path("/saves/EDIT00000000", used), None);
+        assert_eq!(typed_path("\"/saves/EDIT00000000\" ", used), None);
+        assert_eq!(typed_path(" /saves/other", used), Some("/saves/other"));
+        assert_eq!(typed_path("", used), Some(""));
+        assert_eq!(typed_path(" ", None), None);
+        // Browse may bring a folder whose name ends in a space.
+        assert_eq!(
+            typed_path("/saves/mine ", Some(Path::new("/saves/mine "))),
+            None
+        );
+    }
+
+    #[test]
     fn full_update_ignores_the_stored_custom_choice_and_custom_needs_one_part() {
         let mut state = SetupState::new(None, None);
         state.save = ready(SaveKind::FootballLife26);
-        state.game_path = Some("D:/Games/FL".into());
+        state.set_game(Some("D:/Games/FL".into()));
         state.game = GameStatus::Usable {
             archives: vec!["D:/Games/FL/download/data_extra.cpk".into()],
         };
@@ -634,7 +677,7 @@ mod tests {
         assert!(matches!(save, SaveStatus::Invalid(_)));
         assert_eq!(game, GameStatus::Empty);
         let (save, _) = probe(Some(&dir.path().join("missing")), None);
-        assert!(matches!(save, SaveStatus::Invalid(text) if text.contains("does not exist")));
+        assert!(matches!(save, SaveStatus::Missing(text) if text.contains("does not exist")));
         assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
         assert_eq!(probe(None, None), (SaveStatus::Empty, GameStatus::Empty));
     }
@@ -663,7 +706,8 @@ mod tests {
         let GameStatus::Mismatch { coverage } = &game_status else {
             panic!("{game_status:?}");
         };
-        assert!(coverage.problem().contains("data_extra.cpk was not found"));
+        let problem = coverage.problem(info.kind == SaveKind::Pes2021);
+        assert!(problem.contains("data_extra.cpk was not found"));
 
         let mut state = SetupState::new(Some(save), Some(game.path().to_path_buf()));
         state.save = save_status;

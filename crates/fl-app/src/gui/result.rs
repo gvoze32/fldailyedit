@@ -307,7 +307,12 @@ fn not_applied(ui: &mut Ui, view: &ResultView) {
         compact(ui);
         ui.label(RichText::new(format!("Not applied ({})", view.not_applied())).strong());
         if view.groups.is_empty() {
-            ui.label(RichText::new("Every transfer found was applied.").color(theme::muted(ui)));
+            let text = if view.request.parts.transfers {
+                "Every transfer found was applied."
+            } else {
+                "Everything found was applied."
+            };
+            ui.label(RichText::new(text).color(theme::muted(ui)));
             return;
         }
         let shown = view.groups.len().min(MAX_REASONS);
@@ -315,8 +320,13 @@ fn not_applied(ui: &mut Ui, view: &ResultView) {
             ui.horizontal(|ui| {
                 ui.label(format!("{} ({})", reason_label(&group.reason), group.total));
                 if group.relevant > 0 {
+                    let touch = if group.relevant == 1 {
+                        "touches"
+                    } else {
+                        "touch"
+                    };
                     ui.label(
-                        RichText::new(format!("{} touch your save", group.relevant))
+                        RichText::new(format!("{} {touch} your save", group.relevant))
                             .color(theme::tone_color(ui, Tone::Warn)),
                     );
                 }
@@ -357,11 +367,6 @@ fn summary(ui: &mut Ui, view: &ResultView, result: &UpdateResult) {
                     ui,
                     "Already up to date",
                     result.counts.unchanged.to_string(),
-                );
-                row(
-                    ui,
-                    "Skipped for safety",
-                    result.counts.safety_skipped.to_string(),
                 );
                 // File names only; the buttons below open them and
                 // "Copy diagnostics" carries the full paths.
@@ -417,7 +422,8 @@ fn details_tab(ui: &mut Ui, view: &ResultView) {
                 }
                 let c = &result.counts;
                 row(ui, "Already up to date", c.unchanged.to_string());
-                row(ui, "Skipped for safety", c.safety_skipped.to_string());
+                // Mostly players of the live squads whom the save does not have.
+                row(ui, "Checks left out", c.safety_skipped.to_string());
             }
             if let Some(error) = view.error() {
                 row(ui, "Error code", format!("{:?}", error.code));

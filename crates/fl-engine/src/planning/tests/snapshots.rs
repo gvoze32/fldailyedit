@@ -1,14 +1,16 @@
-//! Scenarios for moves and releases derived from complete live squads.
+//! Scenarios for moves and releases derived from live squads.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
-use fl_sources::model::{SquadMember, Transfer, TransferType};
+use fl_sources::model::{
+    ScrapeResult, SquadMember, SquadSnapshot, Transfer, TransferType, UnreadClub,
+};
 
 use super::support::*;
 use crate::matcher::PlayerAttrs;
 use crate::planning::{
-    HistoryEntry, MatchedTransfer, RosterMap, ShirtNumbers, Side, all_roster_ids,
-    match_snapshot_member,
+    HistoryEntry, MatchedTransfer, OverflowSelector, Plan, PlanInput, RosterAction, ShirtNumbers,
+    Side, plan_transfers,
 };
 
 /// `(f"{prefix} {id}", id)` catalog entries.
@@ -390,7 +392,7 @@ fn snapshot_prefers_club_roster_over_unrelated_exact_name() {
     );
     let mut members = vec![member("Endrick", Some(9001))];
     members.extend(squad("Player", current_ids[1..].iter().copied(), |index| {
-        9001 + index as i64
+        9002 + index as i64
     }));
 
     let club_identity = identity(&[(8633, 10)], Some(&matcher));
@@ -412,30 +414,25 @@ fn snapshot_short_name_prefers_local_long_identity_over_catalog_name() {
     let matcher = matcher_with_attrs(
         &[("Gabriel", 90866), ("Gabriel Magalhães", 111207)],
         HashMap::from([(111207, attrs("CB", 28))]),
-        &[],
+        &[("Arsenal", 10), ("Other", 20)],
     );
     let candidate = SquadMember {
         position: "CB".to_owned(),
         age: 28,
         ..member("Gabriel", None)
     };
-    let team_player_map: RosterMap = HashMap::from([(10, vec![111207]), (20, Vec::new())]);
-
-    let found = match_snapshot_member(
+    let club_identity = identity(&[(9825, 10)], Some(&matcher));
+    let mut run = MatchRun::new(
         &matcher,
-        &candidate,
-        10,
-        &team_player_map,
-        80.0,
-        None,
-        &all_roster_ids(&team_player_map),
+        vec![(10, vec![111207]), (20, Vec::new())],
+        &[10, 20],
     );
+    run.identity = Some(&club_identity);
+    run.snapshots = vec![snapshot("Arsenal", 9825, vec![candidate])];
 
-    assert_eq!(
-        (found.id, found.name.as_str()),
-        (Some(111207), "Gabriel Magalhães")
-    );
-    assert_eq!(found.confidence, 100.0);
+    let live = run.run().report.live_squad_ids;
+
+    assert_eq!(live[&10], HashSet::from([111207]));
 }
 
 // py: test_snapshot_global_fuzzy_rejects_unsafe_near_name
@@ -443,32 +440,31 @@ fn snapshot_short_name_prefers_local_long_identity_over_catalog_name() {
 fn snapshot_global_fuzzy_rejects_unsafe_near_name() {
     let matcher = matcher(
         &[("Peque Fernández", 131798), ("Ezequiel Fernández", 140305)],
-        &[],
+        &[("Al Qadsiah", 10), ("Other", 20)],
     );
     let candidate = SquadMember {
         position: "CDM".to_owned(),
         age: 24,
         ..member("Equi Fernández", None)
     };
-    let team_player_map: RosterMap = HashMap::from([(10, Vec::new()), (20, vec![131798])]);
-
-    let found = match_snapshot_member(
+    let club_identity = identity(&[(101918, 10)], Some(&matcher));
+    let mut run = MatchRun::new(
         &matcher,
-        &candidate,
-        10,
-        &team_player_map,
-        80.0,
-        None,
-        &all_roster_ids(&team_player_map),
+        vec![(10, Vec::new()), (20, vec![131798])],
+        &[10, 20],
     );
+    run.identity = Some(&club_identity);
+    run.snapshots = vec![snapshot("Al Qadsiah", 101918, vec![candidate])];
 
-    assert_eq!((found.id, found.name.as_str()), (None, ""));
-    assert!(found.confidence < 95.0, "confidence {}", found.confidence);
+    let live = run.run().report.live_squad_ids;
+
+    assert_eq!(live[&10], HashSet::new());
 }
 
+// The reference moved nobody either.
 // py: test_unhealthy_snapshot_skips_inferred_moves_and_releases
 #[test]
-fn unhealthy_snapshot_skips_inferred_moves_and_releases() {
+fn an_outdated_roster_releases_nobody_but_takes_whom_the_live_squad_has() {
     let source_ids = roster(5001..5039);
     let destination_ids = roster(6001..6017);
     let mut players = vec![("Move Me".to_owned(), 5001)];
@@ -506,7 +502,10 @@ fn unhealthy_snapshot_skips_inferred_moves_and_releases() {
     run.player_names = player_names;
     let matched = run.run().matched;
 
-    assert!(matched.is_empty(), "unexpected matches: {matched:?}");
+    assert_eq!(
+        kinds(&matched),
+        [(Some(5001), TransferType::SquadRegistration)]
+    );
 }
 
 // py: test_complete_squad_snapshot_releases_stale_current_roster_player
@@ -634,7 +633,7 @@ fn snapshot_short_aliases_use_local_shirt_and_position_before_releases() {
         .collect();
     let mut player_attrs = HashMap::from([
         (allan_id, attrs("AMF", 21)),
-        (wrong_savio_id, attrs("RB", 22)),
+        (wrong_savio_id, attrs("RB", 26)),
         (savinho_id, attrs("LWF", 20)),
         (unrelated_allan_id, attrs("RW", 35)),
     ]);
@@ -726,7 +725,7 @@ fn snapshot_does_not_release_player_from_current_transfer_event() {
             "Source FC",
             "Destination FC",
         ),
-        "2026-09-01",
+        "2026-10-01",
         TransferType::Transfer,
     );
     let members = squad("Player", destination_ids.iter().copied(), |index| {
@@ -901,12 +900,14 @@ fn live_squad_move_blocked_by_low_coverage_is_reported() {
         HashMap::new(),
         &[("Source FC", 10), ("Destination FC", 20)],
     );
+    // 7 of the 30 players in the save: it may be another club's squad.
     let mut members = vec![member("Mover Guy", Some(9001))];
     members.extend(squad(
         "Player",
-        destination_ids[..11].iter().copied(),
+        destination_ids[..7].iter().copied(),
         |index| destination_ids[index] as i64,
     ));
+    members.extend(squad("Stranger", 1..5, |index| 9100 + index as i64));
 
     let club_identity = identity(&[(200, 20)], Some(&matcher));
     let mut run = MatchRun::new(
@@ -941,4 +942,461 @@ fn live_squad_move_blocked_by_low_coverage_is_reported() {
         skipped,
         vec![("Mover Guy", "snapshot_coverage_low", true, Some(9001))]
     );
+}
+
+fn unread(team_id_fotmob: i64, exists: bool) -> UnreadClub {
+    UnreadClub {
+        team_id_fotmob,
+        exists,
+        reason: "HTTP 503".to_owned(),
+    }
+}
+
+/// Drops the first player of a full roster that nobody protects.
+struct FirstUnprotected;
+
+impl OverflowSelector for FirstUnprotected {
+    fn find_candidate(
+        &self,
+        _: u32,
+        incoming: u32,
+        roster: &[u32],
+        protected: &HashSet<u32>,
+    ) -> Option<u32> {
+        roster
+            .iter()
+            .copied()
+            .find(|id| *id != 0 && *id != incoming && !protected.contains(id))
+    }
+}
+
+/// Old Club (FotMob 777, save 10) has Mover Guy (3001) and 3002..3022 in the
+/// save, New Club (888, 20) has 4001..4021.
+fn plan_two_clubs(scrape: &ScrapeResult) -> Plan {
+    plan_two_clubs_knowing(HashMap::new(), scrape)
+}
+
+/// The same with what the game knows of some players.
+fn plan_two_clubs_knowing(attrs: HashMap<u32, PlayerAttrs>, scrape: &ScrapeResult) -> Plan {
+    plan_two_clubs_and("Mover Guy", attrs, scrape)
+}
+
+/// The same with another name for Mover Guy.
+fn plan_two_clubs_and(
+    mover: &str,
+    attrs: HashMap<u32, PlayerAttrs>,
+    scrape: &ScrapeResult,
+) -> Plan {
+    let mut players = vec![(mover.to_owned(), 3001), ("Signing Guy".to_owned(), 5001)];
+    players.extend(named("Old Player", 3002..3041));
+    players.extend(named("New Player", 4001..4021));
+    let matcher = matcher_owned(&players, attrs, &[("Old Club", 10), ("New Club", 20)]);
+    let club_identity = identity(&[(777, 10), (888, 20)], Some(&matcher));
+    let names: HashMap<u32, String> = players.into_iter().map(|(name, id)| (id, name)).collect();
+    // A transfer into Old Club finds it full.
+    let old_size = if scrape.transfers.is_empty() {
+        3001..3022
+    } else {
+        3001..3041
+    };
+    plan_transfers(&PlanInput {
+        scrape,
+        matcher: &matcher,
+        club_identity: Some(&club_identity),
+        threshold: 80.0,
+        rosters: &[team(10, &ids(old_size)), team(20, &ids(4001..4021))],
+        club_ids: &club_set(&[10, 20]),
+        history: &[],
+        player_names: &names,
+        overflow: &FirstUnprotected,
+        allow_overflow_release: true,
+        today: chrono::NaiveDate::from_ymd_opt(2026, 10, 24).unwrap(),
+        squad_moves: true,
+    })
+}
+
+fn planned(plan: &Plan) -> Vec<(RosterAction, Option<u32>, Side)> {
+    plan.roster_actions
+        .iter()
+        .map(|action| (action.action, action.matched.player_id, action.matched.to))
+        .collect()
+}
+
+#[test]
+fn nobody_is_released_while_the_squad_he_may_have_joined_is_unread() {
+    let old_squad = snapshot(
+        "Old Club",
+        777,
+        squad("Old Player", 3002..3022, |index| 6000 + index as i64),
+    );
+    let mut new_members = squad("New Player", 4001..4021, |index| 7000 + index as i64);
+    new_members.push(member("Mover Guy", Some(9001)));
+    let new_squad = snapshot("New Club", 888, new_members);
+
+    // Both squads seen: he has moved.
+    let plan = plan_two_clubs(&ScrapeResult {
+        squad_snapshots: vec![old_squad.clone(), new_squad],
+        ..ScrapeResult::default()
+    });
+    assert_eq!(
+        planned(&plan),
+        [(RosterAction::Move, Some(3001), Side::Team(20))]
+    );
+
+    // New Club's page failed: he only looks released.
+    let plan = plan_two_clubs(&ScrapeResult {
+        squad_snapshots: vec![old_squad.clone()],
+        unread_clubs: vec![unread(888, true)],
+        ..ScrapeResult::default()
+    });
+    assert_eq!(planned(&plan), []);
+    let held: Vec<_> = plan
+        .skipped
+        .iter()
+        .map(|row| {
+            (
+                row.player_name.as_str(),
+                row.from_team.as_str(),
+                row.reason.as_str(),
+                row.relevant && row.retryable,
+            )
+        })
+        .collect();
+    assert_eq!(held, [("Mover Guy", "Old Club", "clubs_unread", true)]);
+
+    // An id FotMob does not know hides no squad.
+    let plan = plan_two_clubs(&ScrapeResult {
+        squad_snapshots: vec![old_squad],
+        unread_clubs: vec![unread(888, false)],
+        ..ScrapeResult::default()
+    });
+    assert_eq!(
+        planned(&plan),
+        [(RosterAction::Release, Some(3001), Side::Outside)]
+    );
+}
+
+#[test]
+fn a_club_whose_squad_is_unread_drops_nobody_to_make_room() {
+    let signing = dated(
+        Transfer {
+            to_club_id_fotmob: Some(777),
+            ..transfer("Signing Guy", "Free Agent", "Old Club")
+        },
+        "2026-10-20",
+        TransferType::Transfer,
+    );
+    let scrape = |unread_clubs| ScrapeResult {
+        transfers: vec![signing.clone()],
+        unread_clubs,
+        ..ScrapeResult::default()
+    };
+    let plan = plan_two_clubs(&scrape(Vec::new()));
+    assert_eq!(
+        planned(&plan),
+        [(RosterAction::Add, Some(5001), Side::Team(10))]
+    );
+    assert_eq!(plan.roster_actions[0].overflow_player_id, Some(3001));
+
+    let plan = plan_two_clubs(&scrape(vec![unread(777, true)]));
+    assert_eq!(
+        planned(&plan),
+        [(RosterAction::Skip, Some(5001), Side::Team(10))]
+    );
+    assert_eq!(plan.roster_actions[0].reason, "destination_roster_full");
+    assert!(plan.skipped.iter().all(|row| row.retryable));
+}
+
+/// What `source` says about the way of `player`, undated.
+fn report(source: &str, player: &str, from: &str, to: &str) -> Transfer {
+    Transfer {
+        sources: vec![source.to_owned()],
+        source_urls: vec![format!("https://{source}/")],
+        ..transfer(player, from, to)
+    }
+}
+
+/// Why nobody was released: player and reason.
+fn kept(plan: &Plan) -> Vec<(&str, &str)> {
+    let rows = plan.skipped.iter();
+    rows.map(|row| (row.player_name.as_str(), row.reason.as_str()))
+        .collect()
+}
+
+#[test]
+fn the_young_and_whoever_may_be_listed_under_another_name_stay() {
+    let without_him = || squad("Old Player", 3002..3022, |index| 6000 + index as i64);
+    let plan_with = |age: u32, members: Vec<SquadMember>, reports: Vec<Transfer>| {
+        let attrs = PlayerAttrs {
+            age,
+            ..PlayerAttrs::default()
+        };
+        plan_two_clubs_knowing(
+            HashMap::from([(3001, attrs)]),
+            &ScrapeResult {
+                squad_snapshots: vec![snapshot("Old Club", 777, members)],
+                reports,
+                ..ScrapeResult::default()
+            },
+        )
+    };
+    let gone = || vec![report("wikipedia", "Mover Guy", "Old Club", "Far Away FC")];
+    let by_the_squad = [(3001, "fotmob".to_owned())];
+    let by_both = [(3001, "fotmob+wikipedia".to_owned())];
+
+    // Live squads leave out the academy; a report says he is not in it.
+    assert_eq!(
+        released(&plan_with(24, without_him(), Vec::new())),
+        by_the_squad
+    );
+    let plan = plan_with(23, without_him(), Vec::new());
+    assert_eq!(released(&plan), []);
+    assert_eq!(kept(&plan), [("Mover Guy", "young_player_kept")]);
+    assert_eq!(released(&plan_with(23, without_him(), gone())), by_both);
+
+    // Nobody knows who the other Guy is.
+    let mut with_another = without_him();
+    with_another.push(member("Someother Guy", Some(9100)));
+    for reports in [Vec::new(), gone()] {
+        let plan = plan_with(30, with_another.clone(), reports);
+        assert_eq!(released(&plan), []);
+        assert_eq!(kept(&plan), [("Mover Guy", "similar_name_in_squad")]);
+    }
+}
+
+/// FotMob lists `Pedro Gonçalves` as `Pote`.
+#[test]
+fn whoever_is_like_a_listed_stranger_in_everything_but_the_name_stays() {
+    let plan_with = |height: u32, reports: Vec<Transfer>| {
+        let known = PlayerAttrs {
+            position: "LWF".to_owned(),
+            age: 27,
+            height: 173,
+            countries: &["POR"],
+            ..PlayerAttrs::default()
+        };
+        let mut members = squad("Old Player", 3002..3022, |index| 6000 + index as i64);
+        members.push(SquadMember {
+            position: "LW".to_owned(),
+            country: "POR".to_owned(),
+            age: 27,
+            height,
+            ..member("Pote", Some(9100))
+        });
+        plan_two_clubs_knowing(
+            HashMap::from([(3001, known)]),
+            &ScrapeResult {
+                squad_snapshots: vec![snapshot("Old Club", 777, members)],
+                reports,
+                ..ScrapeResult::default()
+            },
+        )
+    };
+    let plan = plan_with(173, Vec::new());
+    assert_eq!(released(&plan), []);
+    assert_eq!(kept(&plan), [("Mover Guy", "other_name_in_squad")]);
+    assert!(plan.skipped[0].detail.contains("Pote"));
+    let plan = plan_with(174, Vec::new());
+    assert_eq!(released(&plan), [(3001, "fotmob".to_owned())]);
+    // A report about him says more.
+    let gone = report("wikipedia", "Mover Guy", "Old Club", "Far Away FC");
+    let plan = plan_with(173, vec![gone]);
+    assert_eq!(released(&plan), [(3001, "fotmob+wikipedia".to_owned())]);
+}
+
+/// Old Club's live squad has `known` of the 21 players of the save and enough
+/// strangers to be whole.
+fn old_squad_with(known: std::ops::Range<u32>) -> SquadSnapshot {
+    let mut members = squad("Old Player", known, |index| 6000 + index as i64);
+    members.extend((0..11).map(|index| member(&format!("Zz Stranger{index}"), Some(9100 + index))));
+    snapshot("Old Club", 777, members)
+}
+
+fn released(plan: &Plan) -> Vec<(u32, String)> {
+    plan.roster_actions
+        .iter()
+        .filter(|action| action.action == RosterAction::Release)
+        .map(|action| {
+            (
+                action.matched.player_id.unwrap(),
+                action.matched.transfer.sources.join("+"),
+            )
+        })
+        .collect()
+}
+
+#[test]
+fn whom_the_live_squad_lacks_and_a_report_sent_off_is_released() {
+    // 8 of 21: too few to release everybody else, enough to be the same club.
+    let thin = || old_squad_with(3002..3010);
+    let plan_with = |reports: Vec<Transfer>| {
+        plan_two_clubs(&ScrapeResult {
+            squad_snapshots: vec![thin()],
+            reports,
+            ..ScrapeResult::default()
+        })
+    };
+    assert_eq!(released(&plan_with(Vec::new())), []);
+    let gone = |player: u32, sources: &str| (player, format!("fotmob+{sources}"));
+    for to in ["Far Away FC", "Free Agent"] {
+        let plan = plan_with(vec![report("wikipedia", "Mover Guy", "Old Club", to)]);
+        assert_eq!(released(&plan), [gone(3001, "wikipedia")], "to {to}");
+    }
+    // With 4 of 21 it may be another club's squad.
+    let plan = plan_two_clubs(&ScrapeResult {
+        squad_snapshots: vec![old_squad_with(3002..3006)],
+        reports: vec![report("wikipedia", "Mover Guy", "Old Club", "Far Away FC")],
+        ..ScrapeResult::default()
+    });
+    assert_eq!(released(&plan), []);
+    // Word order is the source's own.
+    let plan = plan_with(vec![
+        report("wikipedia", "Mover Guy", "Old Club", "Far Away FC"),
+        report("soccerway", "Guy Mover", "Old Club", "Far Away"),
+    ]);
+    assert_eq!(released(&plan), [gone(3001, "wikipedia+soccerway")]);
+
+    for (what, reports) in [
+        (
+            "his club has him",
+            vec![report(
+                "wikipedia",
+                "Old Player 3002",
+                "Old Club",
+                "Far Away FC",
+            )],
+        ),
+        (
+            "it is about another club",
+            vec![report(
+                "wikipedia",
+                "Mover Guy",
+                "Far Away FC",
+                "Free Agent",
+            )],
+        ),
+        (
+            "he may be at a club of the save that nobody has seen",
+            vec![report("wikipedia", "Mover Guy", "Old Club", "New Club")],
+        ),
+        (
+            "the second team is the same club",
+            vec![report("wikipedia", "Mover Guy", "Old Club", "Old Club II")],
+        ),
+        (
+            "even if it has a name of its own",
+            vec![report("wikipedia", "Mover Guy", "Old Club", "Club NXT")],
+        ),
+        (
+            "it is still to come",
+            vec![Transfer {
+                date: "2027-01-01".to_owned(),
+                ..report("wikipedia", "Mover Guy", "Old Club", "Far Away FC")
+            }],
+        ),
+        (
+            "he was lent and is back",
+            vec![Transfer {
+                date: "2026-02-01".to_owned(),
+                ends: "2026-06-30".to_owned(),
+                transfer_type: TransferType::Loan,
+                ..report("fotmob", "Mover Guy", "Old Club", "Far Away FC")
+            }],
+        ),
+    ] {
+        assert_eq!(released(&plan_with(reports)), [], "{what}");
+    }
+}
+
+/// Old Club's whole squad, which lacks Mover Guy.
+fn old_squad_without_him() -> SquadSnapshot {
+    let members = squad("Old Player", 3002..3022, |index| 6000 + index as i64);
+    snapshot("Old Club", 777, members)
+}
+
+/// New Club's squad, or who of it played last.
+fn new_squad_with(known: std::ops::Range<u32>, complete: bool) -> SquadSnapshot {
+    let members = squad("New Player", known, |index| 7000 + index as i64);
+    SquadSnapshot {
+        complete,
+        ..snapshot("New Club", 888, members)
+    }
+}
+
+#[test]
+fn whoever_may_be_at_an_unseen_club_of_the_save_is_not_released() {
+    let plan_with = |others: Option<SquadSnapshot>, reports: Vec<Transfer>| {
+        plan_two_clubs(&ScrapeResult {
+            squad_snapshots: [old_squad_without_him()]
+                .into_iter()
+                .chain(others)
+                .collect(),
+            reports,
+            ..ScrapeResult::default()
+        })
+    };
+    let joined = || vec![report("soccerway", "Guy Mover", "Old Club", "New Club")];
+    let gone = |sources: &str| [(3001, sources.to_owned())];
+    assert_eq!(released(&plan_with(None, Vec::new())), gone("fotmob"));
+
+    // Who played last there does not tell who else is there.
+    for squad in [None, Some(new_squad_with(4001..4013, false))] {
+        let plan = plan_with(squad, joined());
+        assert_eq!(released(&plan), []);
+        assert_eq!(kept(&plan), [("Mover Guy", "new_club_unconfirmed")]);
+        assert!(plan.skipped[0].detail.contains("has him at New Club"));
+    }
+    let seen = plan_with(Some(new_squad_with(4001..4021, true)), joined());
+    assert_eq!(released(&seen), gone("fotmob+soccerway"));
+}
+
+#[test]
+fn who_played_last_is_at_the_club_and_so_may_be_the_others() {
+    let mut played = new_squad_with(4001..4013, false);
+    played.members.push(member("Mover Guy", Some(8001)));
+    let plan = plan_two_clubs(&ScrapeResult {
+        squad_snapshots: vec![played],
+        ..ScrapeResult::default()
+    });
+    let moved: Vec<_> = plan
+        .roster_actions
+        .iter()
+        .map(|action| (action.action, action.matched.player_id, action.matched.to))
+        .collect();
+    assert_eq!(
+        moved,
+        [(RosterAction::Move, Some(3001), Side::Team(20))],
+        "whoever did not play stays"
+    );
+
+    // A report is not borne out by a line-up without him.
+    let sold = |complete: bool| {
+        plan_two_clubs(&ScrapeResult {
+            squad_snapshots: vec![SquadSnapshot {
+                complete,
+                ..old_squad_with(3002..3010)
+            }],
+            reports: vec![report("wikipedia", "Mover Guy", "Old Club", "Far Away FC")],
+            ..ScrapeResult::default()
+        })
+    };
+    assert_eq!(released(&sold(false)), []);
+    assert_eq!(released(&sold(true)).len(), 1);
+}
+
+#[test]
+fn a_report_of_a_single_word_is_about_whoever_is_called_just_that() {
+    let released_by = |reported: &str| {
+        let scrape = ScrapeResult {
+            squad_snapshots: vec![old_squad_with(3002..3010)],
+            reports: vec![report("wikipedia", reported, "Old Club", "Far Away FC")],
+            ..ScrapeResult::default()
+        };
+        released(&plan_two_clubs_and("Pedrinho", HashMap::new(), &scrape))
+    };
+    assert_eq!(
+        released_by("Pedrinho"),
+        [(3001, "fotmob+wikipedia".to_owned())]
+    );
+    assert_eq!(released_by("Pedrinho Santos"), []);
 }

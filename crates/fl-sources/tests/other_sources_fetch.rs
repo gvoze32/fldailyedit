@@ -12,7 +12,7 @@ use fl_sources::besoccer::fetch_besoccer_transfers;
 use fl_sources::dates::{SinceDate, Window};
 use fl_sources::http::{Request, TransportError};
 use fl_sources::model::{Transfer, VerificationStatus};
-use fl_sources::soccerway::{SoccerwayRequest, fetch_soccerway_transfers};
+use fl_sources::soccerway::{SOCCERWAY_CONCURRENCY, SoccerwayRequest, fetch_soccerway_transfers};
 use fl_sources::sofascore::{SOFASCORE_TRANSFER_PAGE_URL, fetch_sofascore_transfers};
 use fl_sources::sortitoutsi::{SORTITOUTSI_READER_URL, fetch_sortitoutsi_transfers};
 use fl_sources::supplemental::{SourceError, url_with_query};
@@ -226,6 +226,35 @@ async fn transfermarkt_retries_unparseable_first_page() {
 }
 
 #[tokio::test]
+async fn transfermarkt_that_shows_the_reader_nothing_is_an_error() {
+    // What the reader answers for a page the site keeps it out of.
+    let blank = "Title: \n\nURL Source: https://www.transfermarkt.com/x\n\nMarkdown Content:\n\n";
+    let (client, log) = scripted(move |_| Ok(ok(blank.to_owned())));
+    let request = tm_request("2026-08-03", "2026-08-04", Some(4));
+    let error = fetch_transfermarkt_transfers(&client, &request)
+        .await
+        .unwrap_err();
+    assert!(matches!(error, SourceError::Unavailable(_)), "{error}");
+    assert_eq!(log.urls().len(), 3, "each address once, no second round");
+
+    // A page with text but no transfers is asked for twice, then reported, and
+    // so is one that some addresses did not answer for.
+    let (some_text, no_answer) = (ok("not a table".to_owned()), status(500));
+    for answer in [some_text, no_answer] {
+        let (client, log) = scripted(move |request| {
+            Ok(if request.url.contains("transfermarkt.de") {
+                ok(blank.to_owned())
+            } else {
+                answer.clone()
+            })
+        });
+        let result = fetch_transfermarkt_transfers(&client, &request).await;
+        assert!(result.is_err());
+        assert_eq!(log.urls().len(), 6);
+    }
+}
+
+#[tokio::test]
 async fn transfermarkt_falls_back_to_german_reader_domain() {
     if common::fixtures_absent() {
         return;
@@ -418,6 +447,34 @@ async fn sortitoutsi_requests_the_reader_page_and_bounds_by_today() {
     assert_eq!(signals.len(), 1);
 }
 
+#[tokio::test]
+async fn sortitoutsi_page_without_readable_submissions_is_an_error() {
+    let page = |change: &str| {
+        format!(
+            "### Recent Submissions\n\n Enabled \n##### [Some Player](https://sortitoutsi.net/football-manager-data-update/person/1)\n\n\
+             [24 Dec 2026 18:37:49](https://sortitoutsi.net/football-manager-data-update/submission/2)\n\n{change}\n\n\
+             [Proof (x.com)](https://x.com/club/status/3)\n"
+        )
+    };
+    let fetch = async |body: String| {
+        let (client, _log) = scripted(move |_| Ok(ok(body.clone())));
+        fetch_sortitoutsi_transfers(&client, None, ymd("2026-12-25")).await
+    };
+    // Submissions that move nobody are a normal, empty answer.
+    let quiet = fetch(page("Squad Number is now **9** 7")).await.unwrap();
+    assert!(quiet.is_empty());
+    let undated = page("Squad Number is now **9** 7").replace("submission/2", "news/2");
+    for unreadable in [
+        page("Joined New FC"),
+        undated,
+        "Sign in".to_owned(),
+        String::new(),
+    ] {
+        let error = fetch(unreadable).await.unwrap_err();
+        assert!(matches!(error, SourceError::Unavailable(_)), "{error}");
+    }
+}
+
 // ---------------------------------------------------------------- Sofascore
 
 fn next_data_page(transfers: Value) -> String {
@@ -578,8 +635,10 @@ async fn soccerway_resolves_relevant_club_and_reads_feed() {
             .starts_with("https://s.livesport.services/api/v2/search/")
         {
             Ok(ok(search_hit("current-id", "current-fc", "Current FC")))
-        } else {
+        } else if request.url == SOCCERWAY_FEED_URL {
             Ok(ok(feed.clone()))
+        } else {
+            Ok(ok(""))
         }
     });
     let mut request = SoccerwayRequest::new(ymd("2026-08-04"), vec!["Current FC".to_owned()]);
@@ -599,7 +658,7 @@ async fn soccerway_resolves_relevant_club_and_reads_feed() {
         header(&requests[1], "Referer"),
         Some("https://www.soccerway.com/")
     );
-    assert_eq!(requests.len(), 2);
+    assert_eq!(requests.len(), 3, "the second page is empty");
 }
 
 #[tokio::test]
@@ -633,6 +692,34 @@ async fn soccerway_skips_unresolvable_and_failing_clubs() {
     request.since = Some(SinceDate::from("2026-08-03"));
     let transfers = fetch_soccerway_transfers(&client, &request).await.unwrap();
     assert_eq!(transfers.len(), 2);
+}
+
+#[tokio::test]
+async fn soccerway_keeps_what_it_read_before_a_page_failed() {
+    if common::fixtures_absent() {
+        return;
+    }
+    let feed = synthetic("soccerway", "feed");
+    let (client, log) = scripted(move |request| {
+        let url = &request.url;
+        if url.contains("/search/") {
+            Ok(ok(search_hit("current-id", "current-fc", "Current FC")))
+        } else if url == SOCCERWAY_FEED_URL {
+            Ok(ok(feed.clone()))
+        } else {
+            Ok(status(500))
+        }
+    });
+    let mut request = SoccerwayRequest::new(ymd("2026-08-04"), vec!["Current FC".to_owned()]);
+    // The first page does not reach back this far.
+    request.since = Some(SinceDate::from("2020-01-01"));
+    let transfers = fetch_soccerway_transfers(&client, &request).await.unwrap();
+    assert!(log.requests().len() > 2, "asked for the next page");
+    assert!(
+        transfers
+            .iter()
+            .any(|transfer| transfer.player_name == "Ada Example")
+    );
 }
 
 #[tokio::test]
@@ -690,6 +777,39 @@ async fn soccerway_source_deadline_keeps_completed_routes() {
             .iter()
             .all(|t| t.to_club == "Current FC" || t.from_club == "Current FC")
     );
+}
+
+#[tokio::test]
+async fn soccerway_reads_each_club_it_finds_before_searching_more() {
+    if common::fixtures_absent() {
+        return;
+    }
+    let feed = synthetic("soccerway", "feed");
+    let (client, log) = scripted_with_delay(
+        move |request| {
+            let url = &request.url;
+            match url.split_once("q=Club+") {
+                Some((_, rest)) => {
+                    let number = rest.split('&').next().unwrap();
+                    Ok(ok(search_hit(number, "club", &format!("Club {number}"))))
+                }
+                None => Ok(ok(feed.clone())),
+            }
+        },
+        |_| Duration::from_millis(20),
+    );
+    let clubs = (0..500).map(|number| format!("Club {number}")).collect();
+    let mut request = SoccerwayRequest::new(ymd("2026-08-04"), clubs);
+    request.since = Some(SinceDate::from("2026-08-03"));
+    request.deadline = Duration::from_millis(400);
+    let transfers = fetch_soccerway_transfers(&client, &request).await.unwrap();
+    assert!(!transfers.is_empty(), "time ran out with results");
+    let (searches, feeds): (Vec<_>, Vec<_>) = log
+        .requests()
+        .into_iter()
+        .partition(|request| request.url.contains("/search/"));
+    assert!(searches.len() < 500, "time did run out");
+    assert!(searches.len() <= feeds.len() + SOCCERWAY_CONCURRENCY);
 }
 
 // ---------------------------------------------------------------- Wikipedia
@@ -821,18 +941,32 @@ async fn wikipedia_fetch_follows_category_and_page_flows() {
 
 #[tokio::test]
 async fn wikipedia_api_error_payload_is_not_treated_as_empty() {
-    // A non-maxlag API error fails the category, which is logged and skipped:
-    // the fetch yields nothing rather than inventing data.
+    // One category without data is skipped, but somebody has to hear that
+    // none had any.
     let (client, log) = scripted(|_| {
         Ok(ok(
             json!({"error": {"code": "readonly", "info": "no"}}).to_string()
         ))
     });
-    let found = fetch_wikipedia_transfers(&client, None, Window::Summer, ymd("2026-10-25"))
+    let error = fetch_wikipedia_transfers(&client, None, Window::Summer, ymd("2026-10-25"))
         .await
-        .unwrap();
-    assert!(found.is_empty());
+        .unwrap_err();
+    assert!(error.to_string().contains("readonly"), "{error}");
     assert_eq!(log.urls().len(), 1, "no retry for a non-maxlag error");
+
+    // Nor is a list that exists but cannot be read.
+    let (client, _log) = scripted(|request| {
+        let body = if request.url.contains("categorymembers") {
+            json!({"query": {"categorymembers": [{"title": "List of transfers"}]}})
+        } else {
+            json!({"error": {"code": "readonly", "info": "no"}})
+        };
+        Ok(ok(body.to_string()))
+    });
+    let error = fetch_wikipedia_transfers(&client, None, Window::Summer, ymd("2026-10-25"))
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("readonly"), "{error}");
 }
 
 #[tokio::test]

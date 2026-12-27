@@ -8,10 +8,12 @@ use fl_sources::dates::{self, parse_iso_datetime, previous_window_start};
 
 use crate::api::Window;
 use crate::log::LogRecord;
+use crate::planning::ARRIVAL_GRACE_DAYS;
 
-/// Re-scan a little before the last applied run so events published late
-/// (backdated announcements) are still seen.
-pub const SINCE_SAFETY_MARGIN_DAYS: i64 = 7;
+/// Re-scan the time before the last applied run: some events are published
+/// late, and whoever joined a club lately stays there although its live squad
+/// does not have him yet, which a later run has to know as well.
+pub const SINCE_SAFETY_MARGIN_DAYS: i64 = ARRIVAL_GRACE_DAYS;
 
 /// Provider-facing scope of a scrape.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -35,6 +37,17 @@ impl ScrapeScope {
                 )
             }
         }
+    }
+}
+
+impl ScrapeScope {
+    /// Whether every transfer from `start` until today is looked at.
+    pub fn covers(&self, start: NaiveDate, today: NaiveDate) -> bool {
+        let (opens, closes) = match self.since {
+            Some(since) => (since, None),
+            None => dates::get_transfer_window_range(self.window, today),
+        };
+        opens <= start && closes.is_none_or(|day| day >= today)
     }
 }
 
@@ -100,8 +113,8 @@ pub fn resolve_scope(
 }
 
 /// Times of the log records that count as "the save was last updated" for
-/// the window: real (not dry-run) changes of a run that checked transfers.
-/// Records of a run without transfers (`window_neutral`) never move it.
+/// the window: real (not dry-run) changes of a run that checked all transfers.
+/// Records of any other run (`window_neutral`) never move it.
 pub fn applied_times(records: &[LogRecord]) -> Vec<DateTime<Utc>> {
     records
         .iter()
@@ -143,7 +156,7 @@ mod tests {
             record("2026-10-22T10:00:00+00:00", true, false),
         ];
         assert_eq!(save_since_date(&applied_times(&log), &[], today), before);
-        assert_eq!(before, day(2026, 10, 1) - Duration::days(7));
+        assert_eq!(before, day(2026, 9, 1));
     }
 
     #[test]
@@ -167,7 +180,7 @@ mod tests {
         let today = day(2026, 10, 24);
         assert_eq!(
             save_since_date(&[at(2026, 10, 20), at(2026, 10, 1)], &[], today),
-            day(2026, 10, 13)
+            day(2026, 9, 20)
         );
         assert_eq!(
             save_since_date(&[at(2026, 1, 3)], &[], today),
@@ -180,8 +193,8 @@ mod tests {
         let today = day(2026, 10, 24);
         let applied = [at(2026, 10, 20)];
         assert_eq!(
-            save_since_date(&applied, &[day(2026, 9, 1), day(2026, 10, 2)], today),
-            day(2026, 9, 1)
+            save_since_date(&applied, &[day(2026, 8, 1), day(2026, 10, 2)], today),
+            day(2026, 8, 1)
         );
         assert_eq!(
             save_since_date(&applied, &[day(2020, 1, 1)], today),
@@ -191,12 +204,29 @@ mod tests {
 
     #[test]
     fn day_is_taken_in_utc_not_local_time() {
-        // 23:30 UTC on Oct 20 minus 7 days is Oct 13 in UTC regardless of the host zone.
+        // 23:30 UTC on Oct 20 minus 30 days is Sep 20 in UTC regardless of the host zone.
         let applied = [at(2026, 10, 20)];
         assert_eq!(
             save_since_date(&applied, &[], day(2026, 10, 24)),
-            day(2026, 10, 13)
+            day(2026, 9, 20)
         );
+    }
+
+    #[test]
+    fn a_narrower_scope_does_not_cover_what_was_due() {
+        let today = day(2026, 10, 24);
+        let due = day(2026, 7, 1);
+        let covers = |window: Window| {
+            let scope = resolve_scope(&window, false, Some(due), today);
+            scope.covers(due, today)
+        };
+        assert!(covers(Window::Auto) && covers(Window::All) && covers(Window::Since(due)));
+        assert!(!covers(Window::Since(day(2026, 7, 2))));
+        assert!(!covers(Window::Summer), "October is missing");
+        assert!(!covers(Window::Winter));
+        let in_summer = resolve_scope(&Window::Summer, false, Some(due), day(2026, 9, 30));
+        assert!(in_summer.covers(due, day(2026, 9, 30)));
+        assert!(!in_summer.covers(day(2026, 5, 31), day(2026, 9, 30)));
     }
 
     #[test]

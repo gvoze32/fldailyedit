@@ -14,7 +14,7 @@ pub(crate) enum Category {
 
 const GK: &[&str] = &["GK", "GOALKEEPER", "KEEPER", "GOALIE"];
 const DEF: &[&str] = &[
-    "CB", "LB", "RB", "DF", "DEF", "DEFENDER", "BACK", "FULLBACK",
+    "CB", "LB", "RB", "LWB", "RWB", "DF", "DEF", "DEFENDER", "BACK", "FULLBACK",
 ];
 const MID: &[&str] = &[
     "DMF",
@@ -23,6 +23,7 @@ const MID: &[&str] = &[
     "LMF",
     "RMF",
     "DM",
+    "CDM",
     "CM",
     "CAM",
     "AM",
@@ -41,7 +42,9 @@ const FWD: &[&str] = &[
 /// midfielders, and full-backs/wide midfielders (wing-backs).
 const CROSS_LINE_GROUPS: [&[&str]; 3] = [
     &["AMF", "CAM", "AM", "SS"],
-    &["LW", "RW", "LWF", "RWF", "LM", "RM", "LMF", "RMF"],
+    &[
+        "LW", "RW", "LWF", "RWF", "LM", "RM", "LMF", "RMF", "LWB", "RWB",
+    ],
     &["LB", "RB", "FULLBACK", "LM", "RM", "LMF", "RMF"],
 ];
 
@@ -116,7 +119,15 @@ mod tests {
 
     #[test]
     fn wide_players_match_across_lines() {
-        for (provider, pes) in [("LW", "LMF"), ("RW", "RMF"), ("LM", "LWF"), ("RM", "RB")] {
+        for (provider, pes) in [
+            ("LW", "LMF"),
+            ("RW", "RMF"),
+            ("LM", "LWF"),
+            ("RM", "RB"),
+            ("LWB", "LB"),
+            ("RWB", "RMF"),
+            ("LWB", "LWF"),
+        ] {
             assert!(positions_compatible(provider, pes), "{provider} vs {pes}");
         }
     }
@@ -125,6 +136,8 @@ mod tests {
     fn central_lines_stay_incompatible() {
         assert!(!positions_compatible("CF", "DMF"));
         assert!(!positions_compatible("LW", "CB"));
+        assert!(!positions_compatible("CDM", "CF"));
+        assert!(!positions_compatible("RWB", "CMF"));
     }
 
     #[test]

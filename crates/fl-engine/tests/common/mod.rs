@@ -6,7 +6,7 @@
 use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use chrono::{DateTime, Utc};
 use fl_engine::api::{
@@ -14,7 +14,7 @@ use fl_engine::api::{
 };
 use fl_engine::native::NativeFiles;
 use fl_engine::{FixedClock, Services};
-use fl_sources::http::ReplayTransport;
+use fl_sources::http::{BoxFuture, ReplayTransport, Request, Response, Transport, TransportError};
 use fl_sources::team_index::{TeamEntry, parse_catalog};
 use flate2::read::GzDecoder;
 
@@ -63,6 +63,91 @@ pub fn gunzip(path: &Path) -> Vec<u8> {
 pub fn fixture_team_index() -> Arc<[TeamEntry]> {
     let text = fs::read_to_string(repo_root().join("testdata/fotmob_teams.json")).unwrap();
     parse_catalog(&text).unwrap().into()
+}
+
+/// Replays the recordings, which date from when FotMob's JSON API was open:
+/// a request for a club or league page gets the recorded API answer the way
+/// today's page embeds the same data.
+pub struct RecordedPages {
+    recording: ReplayTransport,
+    /// The recording has every club: others do not exist. One that cannot be
+    /// read would hold back all releases.
+    has_every_club: bool,
+    /// Every page delivered, in order.
+    pub delivered: Mutex<Vec<String>>,
+}
+
+impl RecordedPages {
+    pub fn open(cassette: &Path, has_every_club: bool) -> Self {
+        Self {
+            recording: ReplayTransport::from_path(cassette).unwrap(),
+            has_every_club,
+            delivered: Mutex::default(),
+        }
+    }
+
+    /// The recorded API address of a page, and the club it is about.
+    fn recorded(url: &str) -> Option<(String, Option<String>)> {
+        let path = url.strip_prefix("https://www.fotmob.com/")?;
+        let parts: Vec<&str> = path.split('/').collect();
+        let api = "https://www.fotmob.com/api/data";
+        match parts.as_slice() {
+            ["teams", id, "squad", ..] => {
+                Some((format!("{api}/teams?id={id}"), Some(format!("team-{id}"))))
+            }
+            ["leagues", id, "overview", ..] => {
+                Some((format!("{api}/leagues?id={id}&ccode3=GBR"), None))
+            }
+            _ => None,
+        }
+    }
+}
+
+impl Transport for RecordedPages {
+    fn execute<'a>(
+        &'a self,
+        request: &'a Request,
+    ) -> BoxFuture<'a, Result<Response, TransportError>> {
+        Box::pin(async move {
+            let (recorded, club) = match Self::recorded(&request.url) {
+                Some((url, club)) => (
+                    Request {
+                        url,
+                        ..request.clone()
+                    },
+                    Some(club),
+                ),
+                None => (request.clone(), None),
+            };
+            let answer = self.recording.execute(&recorded).await;
+            let mut response = match (answer, &club) {
+                (Err(TransportError::CassetteMiss(_)), Some(Some(_))) if self.has_every_club => {
+                    Response {
+                        status: 404,
+                        headers: Default::default(),
+                        body: Vec::new(),
+                    }
+                }
+                (answer, _) => answer?,
+            };
+            self.delivered.lock().unwrap().push(request.url.clone());
+            let Some(club) = club else {
+                return Ok(response);
+            };
+            if response.status == 200 {
+                let data = response.text().replace("</", "<\\/");
+                let props = match club {
+                    Some(key) => format!(r#"{{"fallback":{{"{key}":{data}}}}}"#),
+                    None => data,
+                };
+                response.body = format!(
+                    r#"<html><body><script id="__NEXT_DATA__" type="application/json">{{"props":{{"pageProps":{props}}}}}</script></body></html>"#
+                )
+                .into_bytes();
+            }
+            Ok(response)
+        })
+    }
 }
 
 /// One recorded scenario (`testdata/e2e/<name>` or `testdata/local/e2e/<name>`).
@@ -195,11 +280,17 @@ impl Workdir {
     }
 
     pub fn services(&self, scenario: &Scenario) -> Services {
-        let transport =
-            ReplayTransport::from_path(&scenario.dir.join("cassette.jsonl.gz")).unwrap();
-        Services {
+        self.recorded_services(scenario).0
+    }
+
+    /// The services, and the transport that knows what was asked for.
+    pub fn recorded_services(&self, scenario: &Scenario) -> (Services, Arc<RecordedPages>) {
+        let cassette = scenario.dir.join("cassette.jsonl.gz");
+        let transport = RecordedPages::open(&cassette, scenario.club().is_none());
+        let transport = Arc::new(transport);
+        let services = Services {
             clock: Arc::new(FixedClock(scenario.now())),
-            transport: Some(Arc::new(transport)),
+            transport: Some(Arc::clone(&transport) as Arc<dyn Transport>),
             native_files: NativeFiles {
                 player_bin: Some(self.player_bin.clone()),
                 team_bin: Some(self.team_bin.clone()),
@@ -207,7 +298,9 @@ impl Workdir {
             },
             skip_sleeps: true,
             team_index: Some(fixture_team_index()),
-        }
+            ..Services::live()
+        };
+        (services, transport)
     }
 
     /// Replace this work directory with the `<WORKDIR>` placeholder of the goldens.

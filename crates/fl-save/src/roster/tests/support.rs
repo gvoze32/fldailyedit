@@ -215,10 +215,10 @@ impl NativePlayers for FakeNative {
         Some(NativePlayer {
             player_id,
             name: "Player",
-            print_name: "",
             position: record.position,
             age: record.age,
             abilities: record.abilities.as_ref(),
+            ..NativePlayer::default()
         })
     }
 

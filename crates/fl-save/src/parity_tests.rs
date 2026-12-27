@@ -230,6 +230,7 @@ fn playerbin_raw(source: &str) -> Option<Vec<u8>> {
         "reference_player_bin" => fs::read(reference.join("Player.bin")).ok(),
         "data_extra" => cpk(reference.join("data_extra.cpk")),
         "data_s2526" => cpk(reference.join("data_s2526.cpk")),
+        // The one sample of PES 2021's own save and archive formats here.
         other => cpk(reference.join("T99 Patch V10").join(format!("{other}.cpk"))),
     }
 }
@@ -488,17 +489,12 @@ reference_save_test!(reference_salah_87to85, "EDIT00000000-salah-87to85");
 reference_save_test!(reference_epltactic, "EDIT00000000epltactic");
 reference_save_test!(reference_gondowan, "EDIT00000000gondowan");
 reference_save_test!(reference_orifl, "EDIT00000000orifl");
-reference_save_test!(reference_t99, "EDIT00000000t99");
+reference_save_test!(reference_pes21_format, "EDIT00000000t99");
 
 #[test]
 fn playerbin_record_ratings_match_python() {
     let mut compared = 0;
-    for source in [
-        "reference_player_bin",
-        "data_extra",
-        "data_s2526",
-        "t99p21_v10_liveupd",
-    ] {
+    for source in ["reference_player_bin", "data_extra", "data_s2526"] {
         let Some(py) = local_fixture(&format!("playerbin_{source}.json.gz")) else {
             continue;
         };
@@ -551,10 +547,9 @@ impl NativePlayers for LabelledNative {
         self.0.get(&id).map(|&position| NativePlayer {
             player_id: id,
             name: "n",
-            print_name: "",
             position,
             age: 20,
-            abilities: None,
+            ..NativePlayer::default()
         })
     }
 }
